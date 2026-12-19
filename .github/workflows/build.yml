@@ -1,105 +1,91 @@
-name: Build Boards
+name: Build Xiaozhi (Gemini backend)
 
 on:
-  # Manual runs exercise the full matrix, including CI-specific options.
   workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "78/xiaozhi-esp32 branch or tag"
+        default: "main"
   push:
-    branches:
-      - main
-      - ci/* # for ci test
-  pull_request:
-    branches:
-      - main
-
-permissions:
-  contents: read
 
 jobs:
-  prepare:
-    name: Determine variants to build
-    runs-on: ubuntu-latest
-    container:
-      image: espressif/idf:release-v6.1
-    outputs:
-      variants: ${{ steps.select.outputs.variants }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Test build tooling
-        run: python -m unittest discover -s scripts/tests -v
-
-      - id: select
-        name: Select variants based on changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          CHANGED_FILE="$RUNNER_TEMP/changed-files.txt"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            git ls-files > "$CHANGED_FILE"
-          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
-            # Checkout is the synthetic merge commit. Compare the PR branch
-            # from its merge base, excluding unrelated updates on main.
-            git diff --name-only --no-renames HEAD^1...HEAD^2 > "$CHANGED_FILE"
-          elif [[ "$BEFORE_SHA" =~ ^0+$ && "$GITHUB_REF" != "refs/heads/main" ]] && \
-               BASE_SHA=$(git merge-base HEAD origin/main); then
-            # First push of a ci/* branch has an all-zero before SHA.
-            git diff --name-only --no-renames "$BASE_SHA" HEAD > "$CHANGED_FILE"
-          elif [[ -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && \
-               git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
-            git diff --name-only --no-renames "$BEFORE_SHA" HEAD > "$CHANGED_FILE"
-          else
-            # A missing baseline (e.g. an unavailable force-pushed commit)
-            # must not silently omit changed boards.
-            git ls-files > "$CHANGED_FILE"
-          fi
-
-          cat "$CHANGED_FILE"
-
-          # Keep the full manual matrix out of environment variables.
-          python scripts/build.py --select-changed < "$CHANGED_FILE" > "$RUNNER_TEMP/variants.json"
-          {
-            printf 'variants='
-            cat "$RUNNER_TEMP/variants.json"
-          } >> "$GITHUB_OUTPUT"
-
   build:
-    name: Build ${{ matrix.ci_name || matrix.full_name }}
-    needs: prepare
-    if: ${{ needs.prepare.outputs.variants != '[]' }}
-    strategy:
-      fail-fast: false  # 单个变体失败不影响其它变体
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.variants) }}
     runs-on: ubuntu-latest
-    container:
-      image: espressif/idf:release-v6.1
+    container: espressif/idf:v5.5.1
+    env:
+      MAX_BIN_BYTES: "8000000"
+      # TFT driver. Your working firmware's init (no colour inversion, SDI/LED pin labels) points to an ILI9341-class panel.
+      # If the screen is wrong, try CONFIG_LCD_ST7789_240X320 (the build log lists every valid name).
+      LCD_KCONFIG: "CONFIG_LCD_ILI9341_240X320"
+      # Optional TFT tweaks, e.g. "DISPLAY_MIRROR_X=true;DISPLAY_SWAP_XY=false"
+      GEMINI_DISPLAY_DEFINES: ""
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Build current variant
-        shell: bash
-        env:
-          BOARD: ${{ matrix.board }}
-          VARIANT: ${{ matrix.name }}
-          BUILD_OPTIONS_JSON: ${{ toJSON(matrix.ci_build_options) }}
-        run: |
-          source "$IDF_PATH/export.sh"
-          OPTIONS=()
-          if [[ "$BUILD_OPTIONS_JSON" != "null" && -n "$BUILD_OPTIONS_JSON" ]]; then
-            OPTIONS+=(--build-options-json "$BUILD_OPTIONS_JSON")
-          fi
-          python scripts/build.py "$BOARD" --name "$VARIANT" "${OPTIONS[@]}"
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v7
+      - name: Checkout overlay (this repo)
+        uses: actions/checkout@v4
         with:
-          name: xiaozhi_${{ matrix.ci_name || matrix.full_name }}_${{ github.sha }}
-          path: build/merged-binary.bin
-          if-no-files-found: error
+          path: overlay
+
+      - name: Checkout upstream Xiaozhi
+        uses: actions/checkout@v4
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: ${{ inputs.upstream_ref || 'main' }}
+          path: upstream
+
+      - name: Apply overlay
+        run: |
+          mkdir -p upstream/main upstream/partitions
+          cp -r overlay/main/. upstream/main/
+          cp -r overlay/partitions/. upstream/partitions/
+          cp overlay/sdkconfig.defaults.gemini upstream/
+
+      - name: Inject device token (optional secret)
+        env:
+          TOKEN: ${{ secrets.GEMINI_DEVICE_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          p = pathlib.Path("upstream/main/gemini/gemini_config.h")
+          s = p.read_text()
+          tok = os.environ.get("TOKEN", "")
+          if tok:
+              s = s.replace("PASTE_DEVICE_TOKEN_HERE", tok)
+              p.write_text(s)
+          if "PASTE_DEVICE_TOKEN_HERE" in s:
+              sys.exit("ERROR: DEVICE_TOKEN not set. Edit main/gemini/gemini_config.h or add GitHub secret GEMINI_DEVICE_TOKEN")
+          PY
+
+      - name: Patch upstream
+        run: python3 overlay/scripts/gemini_patch.py upstream
+
+      - name: Build
+        working-directory: upstream
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          echo "${LCD_KCONFIG}=y" >> sdkconfig.defaults.gemini
+          idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.gemini" set-target esp32s3
+          idf.py build
+
+      - name: Verify board and LCD selection
+        run: |
+          grep -q '^CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y' upstream/sdkconfig || { echo "::error::board symbol not active"; grep -n 'BOARD_TYPE_BREAD' upstream/main/Kconfig.projbuild; exit 1; }
+          grep -q "^${LCD_KCONFIG}=y" upstream/sdkconfig || { echo "::error::LCD symbol ${LCD_KCONFIG} not active. Valid names:"; grep -n 'config LCD_' upstream/main/Kconfig.projbuild; exit 1; }
+
+      - name: Collect + verify
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          mkdir out
+          cp upstream/build/xiaozhi.bin out/xiaozhi.bin
+          python3 $IDF_PATH/components/partition_table/gen_esp32part.py overlay/partitions/partitions.csv out/partition-table.bin
+          SIZE=$(stat -c%s out/xiaozhi.bin)
+          echo "xiaozhi.bin = $SIZE bytes (limit $MAX_BIN_BYTES)" | tee out/size.txt
+          [ "$SIZE" -lt "$MAX_BIN_BYTES" ] || { echo "TOO BIG"; exit 1; }
+          sha256sum out/* | tee -a out/size.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhi-gemini
+          path: out/
