@@ -1,0 +1,24 @@
+# ---- flash / partitions ----
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/partitions_build.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions/partitions_build.csv"
+
+# ---- size ----
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y
+CONFIG_ESP_ERR_TO_NAME_LOOKUP=n
+
+# ---- TLS to Cloudflare ----
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+
+# ---- Gemini mode runs its loop on the main task ----
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+
+# ---- your table has no "model"/"assets" partitions ----
+CONFIG_WAKE_WORD_DISABLED=y
+
+# ---- board: LCD variant; scripts/gemini_patch.py rewrites its pins to your perf-board wiring ----
+CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y
