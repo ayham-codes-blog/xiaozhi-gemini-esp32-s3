@@ -11,7 +11,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: espressif/idf:v5.5.1
+    container: espressif/idf:release-v6.1
     env:
       MAX_BIN_BYTES: "8000000"
       # TFT driver. Your working firmware's init (no colour inversion, SDI/LED pin labels) points to an ILI9341-class panel.
