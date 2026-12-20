@@ -13,6 +13,8 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -37,6 +39,13 @@
 #endif
 
 static const char* TAG = "GeminiApp";
+
+#ifndef GEMINI_MENU_PARTITION
+#define GEMINI_MENU_PARTITION "boot-menu"   // partition label of your boot menu
+#endif
+#ifndef GEMINI_MENU_HOLD_MS
+#define GEMINI_MENU_HOLD_MS 5000            // hold BOOT this long to go back to the boot menu
+#endif
 
 namespace {
 
@@ -177,25 +186,63 @@ void Converse(AudioCodec* codec) {
     Status("Gemini ready");
 }
 
-void ToggleWatcherTask(void*) {
+// Never restart while BOOT is held: GPIO0 low during reset can drop the chip into ROM download mode.
+void RestartWhenReleased() {
+    for (int i = 0; i < 150 && Pressed(); i++) SleepMs(20);   // wait up to 3 s for release
+    SleepMs(100);
+    esp_restart();
+}
+
+// Same mechanism your USB-Hub firmware uses to return to the menu.
+void GoToBootMenu() {
+    const esp_partition_t* menu = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, GEMINI_MENU_PARTITION);
+    if (menu == nullptr) {
+        ESP_LOGE(TAG, "partition '%s' not found", GEMINI_MENU_PARTITION);
+        return;
+    }
+    if (esp_ota_set_boot_partition(menu) != ESP_OK) {
+        ESP_LOGE(TAG, "could not select '%s'", GEMINI_MENU_PARTITION);
+        return;
+    }
+    ESP_LOGW(TAG, "returning to %s", GEMINI_MENU_PARTITION);
+    RestartWhenReleased();
+}
+
+// Always-on BOOT button watcher (both modes).
+//   hold >= 5 s (while held)            -> back to boot-menu
+//   hold 1.5 s .. 5 s, then release     -> switch backend (default <-> gemini)
+//       in default mode only within the first 10 s after power-up, so normal chatting is never interrupted
+void ButtonWatcherTask(void*) {
     InitButton();
-    const int64_t start = NowMs();
-    int64_t held = -1;
-    while (NowMs() - start < GEMINI_TOGGLE_WINDOW_MS) {
+    const bool gemini_mode = GeminiApp::IsGeminiSelected();
+    const int64_t boot_ms = NowMs();
+    int64_t pressed_at = -1;
+    bool menu_done = false;
+    while (true) {
+        const int64_t now = NowMs();
         if (Pressed()) {
-            if (held < 0) held = NowMs();
-            if (NowMs() - held >= GEMINI_TOGGLE_HOLD_MS) {
-                GeminiApp::SetGeminiSelected(true);
-                ESP_LOGW(TAG, "backend -> gemini, restarting");
-                SleepMs(300);
-                esp_restart();
+            if (pressed_at < 0) {
+                pressed_at = now;
+                menu_done = false;
             }
-        } else {
-            held = -1;
+            if (!menu_done && now - pressed_at >= GEMINI_MENU_HOLD_MS) {
+                menu_done = true;
+                GoToBootMenu();  // returns only on failure
+            }
+        } else if (pressed_at >= 0) {
+            const int64_t held = now - pressed_at;
+            const bool in_window = (pressed_at - boot_ms) < GEMINI_TOGGLE_WINDOW_MS;
+            pressed_at = -1;
+            if (!menu_done && held >= GEMINI_TOGGLE_HOLD_MS && held < GEMINI_MENU_HOLD_MS &&
+                (gemini_mode || in_window)) {
+                GeminiApp::SetGeminiSelected(!gemini_mode);
+                ESP_LOGW(TAG, "backend -> %s, restarting", gemini_mode ? "default" : "gemini");
+                RestartWhenReleased();
+            }
         }
         SleepMs(20);
     }
-    vTaskDelete(nullptr);
 }
 
 }  // namespace
@@ -220,8 +267,8 @@ void GeminiApp::SetGeminiSelected(bool on) {
     nvs_close(h);
 }
 
-void GeminiApp::StartToggleWatcher() {
-    xTaskCreate(ToggleWatcherTask, "gemini_toggle", 3072, nullptr, 2, nullptr);
+void GeminiApp::StartButtonWatcher() {
+    xTaskCreate(ButtonWatcherTask, "gemini_btn", 5120, nullptr, 2, nullptr);
 }
 
 void GeminiApp::Run() {
@@ -240,18 +287,13 @@ void GeminiApp::Run() {
     }
 
     Status("Gemini ready");
-    ESP_LOGW(TAG, "Gemini mode ready. Short press BOOT = talk, hold %d ms = back to default.", GEMINI_BACK_HOLD_MS);
+    ESP_LOGW(TAG, "Gemini mode ready. Short press BOOT = talk, hold 1.5-5 s = default backend, hold 5 s = boot menu.");
     while (true) {
         if (Pressed()) {
             const int64_t t = NowMs();
-            while (Pressed() && NowMs() - t < GEMINI_BACK_HOLD_MS) SleepMs(20);
-            if (Pressed()) {
-                SetGeminiSelected(false);
-                Status("Back to default");
-                SleepMs(500);
-                esp_restart();
-            }
-            if (NowMs() - t > 40) Converse(codec);
+            while (Pressed()) SleepMs(20);
+            const int64_t d = NowMs() - t;
+            if (d >= 40 && d < GEMINI_TOGGLE_HOLD_MS) Converse(codec);   // longer holds are handled by the watcher
         }
         SleepMs(20);
     }
