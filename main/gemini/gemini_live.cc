@@ -35,6 +35,28 @@ static const char* TAG = "GeminiLive";
 #define GEMINI_ECHO_HOLD_MS 350      // keep the mic muted this long after the speaker stops (room echo tail)
 #endif
 
+// ---- microphone noise gate (cuts Live API input tokens during pauses) ----
+// Audio is only streamed while someone is talking: the gate opens when a 40 ms frame is louder than the threshold,
+// stays open GATE_HANGOVER_MS after the last loud frame (the server needs that trailing silence to end the turn),
+// then closes with an audioStreamEnd and sends nothing but one short silence frame every GATE_KEEPALIVE_MS.
+// PREROLL_MS of audio from just before the gate opened is sent first, so the first syllable is never clipped.
+#ifndef GEMINI_GATE_THRESHOLD
+#define GEMINI_GATE_THRESHOLD (GEMINI_VAD_THRESHOLD / 2)   // mean |sample| per frame; lower = more sensitive
+#endif
+#ifndef GEMINI_GATE_HANGOVER_MS
+#define GEMINI_GATE_HANGOVER_MS 1500
+#endif
+#ifndef GEMINI_GATE_PREROLL_MS
+#define GEMINI_GATE_PREROLL_MS 400
+#endif
+#ifndef GEMINI_GATE_KEEPALIVE_MS
+#define GEMINI_GATE_KEEPALIVE_MS 5000    // 0 = no keepalive frames (the WebSocket ping still runs)
+#endif
+#ifndef GEMINI_MAX_HOLD_MS
+#define GEMINI_MAX_HOLD_MS 30000         // safety: never keep the mic muted for the speaker longer than this
+#endif
+static_assert(GEMINI_GATE_PREROLL_MS >= GEMINI_MIC_CHUNK_MS, "pre-roll must hold at least one mic frame");
+
 static_assert(GEMINI_MIC_RATE == 16000, "the mic frame JSON below declares audio/pcm;rate=16000");
 
 namespace {
@@ -57,6 +79,15 @@ struct PsramDeleter {
 using PsramBuf = std::unique_ptr<uint8_t, PsramDeleter>;
 PsramBuf PsramAlloc(size_t n) {
     return PsramBuf(static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+}
+
+// Set when a session ended because Google's quota was exhausted (close code 1011 / "quota"). The next /token request
+// then carries "rotate_model": true so the Worker can hand out a different Live model. Survives between taps.
+std::atomic<bool> g_rotate_model{false};
+
+bool IsQuotaError(const std::string& e) {
+    return e.find("1011") != std::string::npos || e.find("uota") != std::string::npos ||
+           e.find("RESOURCE_EXHAUSTED") != std::string::npos;
 }
 
 // ------------------------------------------------------------------ HTTP to the worker
@@ -130,7 +161,7 @@ bool HttpPostJson(const char* path, const std::string& body, size_t resp_cap, in
 }
 
 struct TokenInfo {
-    std::string token, ws_url, setup_json, voice, language;
+    std::string token, ws_url, setup_json, voice, language, model;
 };
 
 std::string PercentEncode(const std::string& in) {
@@ -151,8 +182,10 @@ std::string PercentEncode(const std::string& in) {
 
 // voice_now / language_now: values the Worker just gave us (set_voice / set_language). They beat the Worker's KV
 // for this one token, so a reconnect right after a switch can never pick up a stale value.
-bool FetchToken(TokenInfo* out, const std::string& voice_now, const std::string& lang_now, std::string* err) {
+bool FetchTokenOnce(TokenInfo* out, const std::string& voice_now, const std::string& lang_now, bool rotate,
+                    std::string* err) {
     cJSON* rq = cJSON_CreateObject();
+    if (rotate) cJSON_AddBoolToObject(rq, "rotate_model", 1);
     if (!voice_now.empty()) cJSON_AddStringToObject(rq, "voice_now", voice_now.c_str());
     if (!lang_now.empty()) cJSON_AddStringToObject(rq, "language_now", lang_now.c_str());
     char* rs = cJSON_PrintUnformatted(rq);
@@ -186,9 +219,19 @@ bool FetchToken(TokenInfo* out, const std::string& voice_now, const std::string&
         cJSON* l = cJSON_GetObjectItem(j, "language");
         if (cJSON_IsString(v) && v->valuestring) out->voice = v->valuestring;
         if (cJSON_IsString(l) && l->valuestring) out->language = l->valuestring;
+        cJSON* m = cJSON_GetObjectItem(j, "model");          // optional: only logged
+        if (cJSON_IsString(m) && m->valuestring) out->model = m->valuestring;
     }
     cJSON_Delete(j);
     if (!ok) *err = "token: incomplete reply";
+    return ok;
+}
+
+// Consumes the rotate flag; if the request fails before a token arrives, the flag is put back for the next try.
+bool FetchToken(TokenInfo* out, const std::string& voice_now, const std::string& lang_now, std::string* err) {
+    const bool rotate = g_rotate_model.exchange(false);
+    const bool ok = FetchTokenOnce(out, voice_now, lang_now, rotate, err);
+    if (!ok && rotate) g_rotate_model.store(true);
     return ok;
 }
 
@@ -550,6 +593,7 @@ size_t Resample(const int16_t* in, size_t n, int in_rate, int16_t* out, size_t c
 
 const char kMicPrefix[] = "{\"realtimeInput\":{\"audio\":{\"data\":\"";
 const char kMicSuffix[] = "\",\"mimeType\":\"audio/pcm;rate=16000\"}}}";
+const char kAudioEnd[] = "{\"realtimeInput\":{\"audioStreamEnd\":true}}";   // tells the server the mic stream paused
 
 // ------------------------------------------------------------------ one WebSocket link (token + socket + setup)
 struct Link {
@@ -597,7 +641,8 @@ bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now
         *err = Ascii(*err, 110);
         return false;
     }
-    ESP_LOGW(TAG, "token ok: voice=%s language=%s", L.tok.voice.c_str(), L.tok.language.c_str());
+    ESP_LOGW(TAG, "token ok: voice=%s language=%s model=%s", L.tok.voice.c_str(), L.tok.language.c_str(),
+             L.tok.model.empty() ? "(worker default)" : L.tok.model.c_str());
     // The ws_url from the Worker has no secret in it (the access_token is appended below), so it is safe to log.
     ESP_LOGW(TAG, "ws url: %s (token %u chars)", L.tok.ws_url.c_str(), (unsigned)L.tok.token.size());
 
@@ -703,7 +748,17 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
 
     // ---- 1-3. token + WebSocket + setup handshake ----
     Link link;
-    if (!OpenLink(link, voice_now, lang_now, &res.error)) return res;
+    bool opened_link = OpenLink(link, voice_now, lang_now, &res.error);
+    if (!opened_link && IsQuotaError(res.error)) {
+        // This model's quota is used up: ask the Worker for a different one and try once more right away.
+        ESP_LOGW(TAG, "quota error at connect (%s): retrying with rotate_model", res.error.c_str());
+        g_rotate_model.store(true);
+        status("Switching model...");
+        res.error.clear();
+        opened_link = OpenLink(link, voice_now, lang_now, &res.error);
+        if (!opened_link && IsQuotaError(res.error)) g_rotate_model.store(true);   // still out: rotate again next tap
+    }
+    if (!opened_link) return res;
     Sess* sess = link.sess.get();
     if (stop_requested()) {
         CloseLink(link);
@@ -750,6 +805,34 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
             state_since = NowMs();
             state(st);
         }
+    };
+
+    // ---- microphone gate state (see GEMINI_GATE_* at the top of this file) ----
+    constexpr size_t kPreFrames = GEMINI_GATE_PREROLL_MS / GEMINI_MIC_CHUNK_MS;
+    std::vector<int16_t> pre(kPreFrames * out_cap);      // ring of the most recent silent frames
+    std::vector<size_t> pre_len(kPreFrames, 0);
+    std::vector<int16_t> zeros(out_cap, 0);              // keepalive frame
+    size_t pre_head = 0, pre_count = 0;
+    bool gate_open = false;
+    int64_t last_gate_voice = 0, last_keepalive = 0, hold_since = 0, last_diag = 0;
+    bool hold_warned = false;
+    uint32_t sent_frames = 0, gated_frames = 0;
+    int lvl_max = 0;
+
+    // Encodes n 16 kHz samples and sends them as one realtimeInput.audio message.
+    auto send_pcm = [&](const int16_t* pcm, size_t n) -> bool {
+        size_t olen = 0;
+        if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(json.data() + sizeof(kMicPrefix) - 1), b64_cap, &olen,
+                                  reinterpret_cast<const unsigned char*>(pcm), n * 2) != 0) {
+            return false;
+        }
+        char* tail = json.data() + sizeof(kMicPrefix) - 1 + olen;
+        memcpy(tail, kMicSuffix, sizeof(kMicSuffix));   // includes the terminating NUL
+        const int total = (int)(sizeof(kMicPrefix) - 1 + olen + sizeof(kMicSuffix) - 1);
+        return esp_websocket_client_send_text(sess->ws, json.data(), total, pdMS_TO_TICKS(2000)) >= 0;
+    };
+    auto send_audio_end = [&]() {
+        esp_websocket_client_send_text(sess->ws, kAudioEnd, (int)sizeof(kAudioEnd) - 1, pdMS_TO_TICKS(1000));
     };
 
     while (true) {
@@ -896,11 +979,29 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
         }
         const size_t n16 = Resample(mono.data(), frame, in_rate, mic16.data(), mic16.size(), GEMINI_MIC_RATE);
 
-        // Half-duplex: while the speaker is (or was just) playing, send silence so the model never hears itself.
-        const bool hold = playing || (now - last_play < GEMINI_ECHO_HOLD_MS);
-        if (hold) {
-            std::fill(mic16.begin(), mic16.begin() + (long)n16, (int16_t)0);
-        } else if ((int)(sum / (int64_t)frame) > GEMINI_VAD_THRESHOLD) {
+        const int lvl = (int)(sum / (int64_t)frame);     // mean |sample| of this 40 ms frame
+        lvl_max = std::max(lvl_max, lvl);
+
+        // Half-duplex: while the speaker is (or was just) playing, nothing is sent, so the model never hears itself.
+        // Safety: if that "speaker busy" flag ever stays on for GEMINI_MAX_HOLD_MS, unmute anyway (and say so in the log).
+        const bool raw_hold = playing || (now - last_play < GEMINI_ECHO_HOLD_MS);
+        bool hold = raw_hold;
+        if (!raw_hold) {
+            hold_since = 0;
+            hold_warned = false;
+        } else {
+            if (hold_since == 0) hold_since = now;
+            if (now - hold_since > GEMINI_MAX_HOLD_MS) {
+                if (!hold_warned) {
+                    ESP_LOGW(TAG, "mic was muted for %d s (playing=%d buffered=%u): forcing it open",
+                             GEMINI_MAX_HOLD_MS / 1000, (int)playing, (unsigned)GeminiAudio::Buffered());
+                    hold_warned = true;
+                }
+                hold = false;
+            }
+        }
+
+        if (!hold && lvl > GEMINI_VAD_THRESHOLD) {
             last_voice = now;
             last_activity = now;
             voice_seen = true;
@@ -910,16 +1011,54 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
             voice_seen = false;
         }
 
-        size_t olen = 0;
-        if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(json.data() + sizeof(kMicPrefix) - 1), b64_cap, &olen,
-                                  reinterpret_cast<const unsigned char*>(mic16.data()), n16 * 2) != 0) {
-            continue;
+        // ---- noise gate: stream only while someone is talking ----
+        const bool loud = !hold && lvl > GEMINI_GATE_THRESHOLD;
+        if (loud) last_gate_voice = now;
+
+        if (hold) {
+            if (gate_open) {
+                gate_open = false;
+                send_audio_end();
+            }
+            pre_count = 0;
+            gated_frames++;
+        } else {
+            if (loud && !gate_open) {
+                gate_open = true;
+                // the audio from just before the onset goes first, oldest frame first
+                for (size_t k = 0; k < pre_count; k++) {
+                    const size_t idx = (pre_head + kPreFrames - pre_count + k) % kPreFrames;
+                    send_pcm(pre.data() + idx * out_cap, pre_len[idx]);
+                    sent_frames++;
+                }
+                pre_count = 0;
+            }
+            if (gate_open && now - last_gate_voice <= GEMINI_GATE_HANGOVER_MS) {
+                if (send_pcm(mic16.data(), n16)) sent_frames++;
+            } else {
+                if (gate_open) {                 // silent for the whole hangover: close the gate
+                    gate_open = false;
+                    send_audio_end();
+                }
+                gated_frames++;
+                memcpy(pre.data() + pre_head * out_cap, mic16.data(), n16 * 2);   // keep it for the next onset
+                pre_len[pre_head] = n16;
+                pre_head = (pre_head + 1) % kPreFrames;
+                if (pre_count < kPreFrames) pre_count++;
+                if (GEMINI_GATE_KEEPALIVE_MS > 0 && now - last_keepalive >= GEMINI_GATE_KEEPALIVE_MS) {
+                    send_pcm(zeros.data(), n16);   // one 40 ms silence frame
+                    last_keepalive = now;
+                }
+            }
         }
-        char* tail = json.data() + sizeof(kMicPrefix) - 1 + olen;
-        memcpy(tail, kMicSuffix, sizeof(kMicSuffix));   // includes the terminating NUL
-        const int total = (int)(sizeof(kMicPrefix) - 1 + olen + sizeof(kMicSuffix) - 1);
-        if (esp_websocket_client_send_text(sess->ws, json.data(), total, pdMS_TO_TICKS(2000)) < 0) {
-            if (sess->closed) break;
+
+        if (now - last_diag >= 5000) {           // lets you tune the thresholds from the serial log
+            ESP_LOGW(TAG, "mic: peak %d (gate>%d, voice>%d) muted=%d gate=%d sent=%u gated=%u", lvl_max,
+                     (int)GEMINI_GATE_THRESHOLD, (int)GEMINI_VAD_THRESHOLD, (int)hold, (int)gate_open,
+                     (unsigned)sent_frames, (unsigned)gated_frames);
+            lvl_max = 0;
+            sent_frames = gated_frames = 0;
+            last_diag = now;
         }
     }
 
@@ -944,6 +1083,10 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
         } else {
             res.ok = true;                         // plain close / goAway
         }
+    }
+    if (IsQuotaError(res.error)) {
+        g_rotate_model.store(true);                // the next BOOT tap asks the Worker for another Live model
+        ESP_LOGW(TAG, "quota error: next /token request will ask for a different model");
     }
     ESP_LOGW(TAG, "Live session ended: ok=%d idle=%d radio=%d err=%s", (int)res.ok, (int)res.idle_end, (int)res.radio,
              res.error.c_str());
