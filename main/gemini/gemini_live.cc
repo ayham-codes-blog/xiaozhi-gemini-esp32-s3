@@ -428,13 +428,15 @@ void WsEvent(void* arg, esp_event_base_t, int32_t id, void* data) {
             break;
         case WEBSOCKET_EVENT_ERROR: {
             char b[120];
-            if (d && d->error_handle.error_type == WEBSOCKET_ERROR_TYPE_HANDSHAKE) {
-                snprintf(b, sizeof(b), "WS handshake HTTP %d", d->error_handle.esp_ws_handshake_status_code);
-            } else if (d) {
-                // tls = esp-tls error, stack = mbedTLS error, sock = socket errno: tells TLS/DNS/TCP failures apart
-                snprintf(b, sizeof(b), "WS error type %d tls 0x%x stack 0x%x sock %d",
-                         (int)d->error_handle.error_type, (unsigned)d->error_handle.esp_tls_last_esp_err,
-                         (unsigned)d->error_handle.esp_tls_stack_err, (int)d->error_handle.esp_transport_sock_errno);
+            if (d) {
+                // One compact line (fits the eyes caption): t = error type, tls = esp-tls error, stk = mbedTLS error
+                // (shown as -0x.... like the mbedTLS docs), sk = socket errno, hs = HTTP status of the WS upgrade.
+                const auto& eh = d->error_handle;
+                const int stk = (int)eh.esp_tls_stack_err;
+                snprintf(b, sizeof(b), "WS t%d tls 0x%x stk %s0x%x sk %d hs %d", (int)eh.error_type,
+                         (unsigned)eh.esp_tls_last_esp_err, stk < 0 ? "-" : "", (unsigned)(stk < 0 ? -stk : stk),
+                         (int)eh.esp_transport_sock_errno, (int)eh.esp_ws_handshake_status_code);
+                ESP_LOGE(TAG, "%s (cert flags 0x%x)", b, (unsigned)eh.esp_tls_cert_verify_flags);
             } else {
                 snprintf(b, sizeof(b), "WS error");
             }
@@ -553,6 +555,31 @@ void CloseLink(Link& L) {
     }
 }
 
+// "wss://host[:port]/path" -> host / port / path, so esp_websocket_client gets an explicit SNI host name and the long
+// ?access_token=... query is only part of the GET line. Returns false for anything unexpected (caller then uses the URI).
+struct WsParts {
+    std::string host, path;
+    int port = 443;
+};
+
+bool SplitWsUrl(const std::string& u, WsParts* o) {
+    static const char kScheme[] = "wss://";
+    const size_t sl = sizeof(kScheme) - 1;
+    if (u.compare(0, sl, kScheme) != 0) return false;
+    const size_t pe = u.find('/', sl);
+    std::string auth = u.substr(sl, pe == std::string::npos ? std::string::npos : pe - sl);
+    o->path = pe == std::string::npos ? "/" : u.substr(pe);
+    if (o->path.find('?') != std::string::npos) return false;
+    const size_t colon = auth.find(':');
+    if (colon != std::string::npos) {
+        o->port = atoi(auth.c_str() + colon + 1);
+        auth.resize(colon);
+    }
+    if (auth.empty() || o->port <= 0 || o->port > 65535) return false;
+    o->host = auth;
+    return true;
+}
+
 // Fetches a fresh token, opens the WebSocket and completes the setup handshake. On failure the link is closed.
 bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now, std::string* err) {
     L.tok = TokenInfo();
@@ -570,7 +597,12 @@ bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now
     s->pcm = PsramAlloc(kPcmCap);
     if (!s->msg || !s->pcm) { *err = "out of memory (ws buffers)"; return false; }
 
-    const std::string url = L.tok.ws_url + "?access_token=" + PercentEncode(L.tok.token);
+    const std::string query = "?access_token=" + PercentEncode(L.tok.token);
+    const std::string url = L.tok.ws_url + query;
+    WsParts parts;
+    const bool split_ok = SplitWsUrl(L.tok.ws_url, &parts);
+    const std::string full_path = parts.path + query;
+    ESP_LOGW(TAG, "ws host=%s port=%d path=%s split=%d", parts.host.c_str(), parts.port, parts.path.c_str(), (int)split_ok);
 
     // Up to two connect attempts: a quick failure (error event right away, before any timeout) gets one clean retry
     // with a brand-new client; a timeout is not retried so the user never waits twice as long.
@@ -585,7 +617,16 @@ bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now
         }
 
         esp_websocket_client_config_t cfg = {};
-        cfg.uri = url.c_str();
+        // First attempt: explicit host/port/path (host is also the TLS SNI name). The retry uses the plain URI instead,
+        // so if one way of describing the same server trips something, the other gets a chance.
+        if (split_ok && attempt == 0) {
+            cfg.host = parts.host.c_str();
+            cfg.port = parts.port;
+            cfg.path = full_path.c_str();
+        } else {
+            cfg.uri = url.c_str();
+        }
+        ESP_LOGW(TAG, "WS attempt %d via %s", attempt + 1, (split_ok && attempt == 0) ? "host/port/path" : "uri");
         cfg.transport = WEBSOCKET_TRANSPORT_OVER_SSL;            // wss:// explicitly (never plain TCP)
         cfg.buffer_size = GEMINI_WS_BUFFER_SIZE;
         cfg.task_stack = std::max(GEMINI_WS_TASK_STACK, 10240);   // the TLS handshake runs in this task

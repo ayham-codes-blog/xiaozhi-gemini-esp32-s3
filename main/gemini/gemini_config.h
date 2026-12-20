@@ -78,8 +78,9 @@
 #define GEMINI_BEEP_AMPLITUDE          4500    // was 9000
 
 // ---- power / stability (used by gemini_app.cc) ----
-#define GEMINI_WIFI_TX_POWER_QDBM      72      // esp_wifi_set_max_tx_power unit is 0.25 dBm: 72 = 18 dBm (was 52 = 13 dBm)
-#define GEMINI_BACKLIGHT_PERCENT       70
+#define GEMINI_WIFI_TX_POWER_QDBM      58      // esp_wifi_set_max_tx_power unit is 0.25 dBm: 58 = 14.5 dBm (72 = 18 dBm browned out the 3.3 V rail)
+#define GEMINI_BACKLIGHT_PERCENT       65
+#define GEMINI_ERROR_CAPTION_MS        8000    // how long a Live/WebSocket error stays on screen before the /voice fallback
 #define GEMINI_HELP_MS                 6000    // BOOT shortcuts guide: how long it stays on screen
 
 // ---- PSRAM jitter buffer (MALLOC_CAP_SPIRAM) ----

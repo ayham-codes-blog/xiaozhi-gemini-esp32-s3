@@ -23,6 +23,7 @@
 #include <esp_event.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_rom_sys.h>
 #include <esp_netif.h>
 #include <esp_netif_sntp.h>
 #include <esp_ota_ops.h>
@@ -371,14 +372,22 @@ void ShowHelp(const std::string& first = "") {
 // ---- hardware-reset the ST7789 right before a software reboot into ANOTHER app / the default Chinese mode ----
 // CS is tied to GND on this TFT, so after esp_restart() the panel can keep showing white unless its RST pin is
 // pulsed. Only called on the way OUT of Gemini mode; Gemini mode's own display init is not touched.
+// Uses busy-wait delays (esp_rom_delay_us) so it also works before the FreeRTOS scheduler is running.
 void PulseLcdReset() {
     const gpio_num_t rst = GEMINI_LCD_RST_GPIO;
+    gpio_reset_pin(rst);               // make sure the pad is a plain GPIO
     gpio_set_direction(rst, GPIO_MODE_OUTPUT);
     gpio_set_level(rst, 0);
-    SleepMs(20);                       // RST low 20 ms
+    esp_rom_delay_us(20 * 1000);       // RST low 20 ms
     gpio_set_level(rst, 1);
-    SleepMs(120);                      // RST high 120 ms: panel finishes its internal reset
+    esp_rom_delay_us(120 * 1000);      // RST high 120 ms: panel finishes its internal reset
 }
+
+// Hardware-reset the panel at the very start of boot, BEFORE the board constructs the display (so before SetupUI()).
+// It must not run later than that: once the board has initialised the ST7789, a reset would wipe its init
+// (orientation, colour order, display-on) and leave the screen blank/white until the next full init.
+// Constructor priority 101 = as early as user code can run (before app_main and before any Board object exists).
+__attribute__((constructor(101))) void EarlyLcdReset() { PulseLcdReset(); }
 
 // ---- never restart while BOOT is held: GPIO0 low during reset can drop the chip into ROM download mode ----
 // reset_lcd = true for restarts that leave Gemini mode (default Chinese mode / boot menu).
@@ -568,14 +577,16 @@ void Conversation(AudioCodec* codec) {
                                r.error.find("no response") != std::string::npos;
         if (net_fatal) RecoverRestart(HasIp() ? "TLS/network error" : "Wi-Fi lost");   // returns only if already tried
         if (GEMINI_LIVE_FALLBACK_TO_VOICE) {
-            Caption("Live failed: " + r.error, 3000);
-            SleepMs(1200);
+            // The caption is the bare error line (the eyes caption holds ~48 characters), shown for 8 s so it can be read.
+            GeminiEyes::SetMode(EyeMode::kError);
+            Caption(r.error, GEMINI_ERROR_CAPTION_MS);
+            SleepMs(GEMINI_ERROR_CAPTION_MS);
             VoiceTurn(codec);                 // same tap, old record-then-reply path
         } else {
             GeminiEyes::SetMode(EyeMode::kError);
-            Caption("Live: " + r.error, 5000);
+            Caption(r.error, GEMINI_ERROR_CAPTION_MS);
             Beep(codec, 300, 400);
-            SleepMs(1500);
+            SleepMs(GEMINI_ERROR_CAPTION_MS);
             EyesIdle();
         }
         return;
@@ -583,9 +594,9 @@ void Conversation(AudioCodec* codec) {
     if (!r.ok) {
         ESP_LOGE(TAG, "live ended with error: %s", r.error.c_str());
         GeminiEyes::SetMode(EyeMode::kError);
-        Caption(r.error, 5000);
+        Caption(r.error, GEMINI_ERROR_CAPTION_MS);
         Beep(codec, 300, 400);
-        SleepMs(1500);
+        SleepMs(GEMINI_ERROR_CAPTION_MS);
     } else {
         Beep(codec, 600, 80);             // soft low beep = conversation ended
     }
