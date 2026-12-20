@@ -374,13 +374,13 @@ void ShowHelp(const std::string& first = "") {
 // pulsed. Only called on the way OUT of Gemini mode; Gemini mode's own display init is not touched.
 // Uses busy-wait delays (esp_rom_delay_us) so it also works before the FreeRTOS scheduler is running.
 void PulseLcdReset() {
-    const gpio_num_t rst = GEMINI_LCD_RST_GPIO;
-    gpio_reset_pin(rst);               // make sure the pad is a plain GPIO
+    const gpio_num_t rst = GEMINI_LCD_RST_GPIO;   // GPIO_NUM_3 = DISPLAY_RST_PIN
+    gpio_reset_pin(rst);               // take the pad back as a plain GPIO, even if the LCD driver freed or locked it
     gpio_set_direction(rst, GPIO_MODE_OUTPUT);
     gpio_set_level(rst, 0);
-    esp_rom_delay_us(20 * 1000);       // RST low 20 ms
+    esp_rom_delay_us(50 * 1000);       // RST low 50 ms
     gpio_set_level(rst, 1);
-    esp_rom_delay_us(120 * 1000);      // RST high 120 ms: panel finishes its internal reset
+    esp_rom_delay_us(150 * 1000);      // RST high 150 ms: panel finishes its internal reset
 }
 
 // Hardware-reset the panel at the very start of boot, BEFORE the board constructs the display (so before SetupUI()).

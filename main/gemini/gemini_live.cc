@@ -427,6 +427,13 @@ void WsEvent(void* arg, esp_event_base_t, int32_t id, void* data) {
             s->closed.store(true);
             break;
         case WEBSOCKET_EVENT_ERROR: {
+            // error_type NONE (t0) carries no information: its other fields are uninitialised (that is the huge "sk"
+            // number you saw). It used to end a healthy session with red error eyes. Ignore it: a real drop is still
+            // reported by a typed error (t1..t4) or by the DISCONNECTED / CLOSED event, which ends the session cleanly.
+            if (!d || d->error_handle.error_type == WEBSOCKET_ERROR_TYPE_NONE) {
+                ESP_LOGW(TAG, "WS error event with type NONE ignored");
+                break;
+            }
             char b[120];
             if (d) {
                 // One compact line (fits the eyes caption): t = error type, tls = esp-tls error, stk = mbedTLS error
@@ -449,10 +456,13 @@ void WsEvent(void* arg, esp_event_base_t, int32_t id, void* data) {
             if (d->op_code == 0x8) {                         // close frame: 2-byte code + reason text
                 if (d->data_len >= 2 && d->data_ptr) {
                     const unsigned char* p = reinterpret_cast<const unsigned char*>(d->data_ptr);
-                    char b[140];
-                    snprintf(b, sizeof(b), "closed %d: %s", (p[0] << 8) | p[1],
-                             Ascii(std::string(d->data_ptr + 2, (size_t)d->data_len - 2), 100).c_str());
-                    s->SetError(b);
+                    const int code = (p[0] << 8) | p[1];
+                    if (code != 1000 && code != 1001) {          // 1000 / 1001 = normal close: end quietly, no red eyes
+                        char b[140];
+                        snprintf(b, sizeof(b), "closed %d: %s", code,
+                                 Ascii(std::string(d->data_ptr + 2, (size_t)d->data_len - 2), 100).c_str());
+                        s->SetError(b);
+                    }
                 }
                 s->closed.store(true);
                 break;
@@ -654,9 +664,10 @@ bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now
             break;
         }
         const std::string e = s->GetError();
-        *err = e.empty() ? "WS connect timeout" : e;
+        const bool fast_fail = s->closed.load();       // closed/disconnected before connecting, i.e. not a timeout
+        *err = !e.empty() ? e : (fast_fail ? "WS closed before connect" : "WS connect timeout");
         CloseLink(L);
-        if (e.empty()) return false;       // timeout: do not retry
+        if (!fast_fail) return false;      // timeout: do not retry
     }
     if (!linked) return false;
 
@@ -727,6 +738,8 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
     bool voice_seen = false;
     bool speaking = false;
     bool user_stop = false;
+    int64_t state_since = t_start;       // when the current eye/session state began
+    int64_t turn_done_since = 0;         // when turnComplete was first seen and not yet handled
     int fails = 0;
     bool reconnect_pending = false;      // set_voice succeeded: reopen the WebSocket right away
     std::string announce_text;           // greeting the new voice speaks after the reconnect
@@ -734,6 +747,7 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
     auto set_state = [&](State st) {
         if (st != cur_state) {
             cur_state = st;
+            state_since = NowMs();
             state(st);
         }
     };
@@ -751,7 +765,10 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
             tools.swap(sess->tools);
         }
         for (const Tool& t : tools) {
-            if (!speaking) set_state(State::kThinking);
+            // Instant tools (the model calls set_emotion around every reply) must NOT flip the eyes to Thinking:
+            // that is what left them stuck on "..." when the call arrived after the turn had already finished.
+            const bool quick_tool = (t.name == "set_emotion" || t.name == "show_help");
+            if (!speaking && !quick_tool) set_state(State::kThinking);
             std::string result = "ok";
             if (t.name == "set_emotion") {
                 if (ev.on_emotion) ev.on_emotion(t.arg);
@@ -840,10 +857,24 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
             last_play = now;
             last_activity = now;
         }
-        if (sess->turn_done && !playing) {
-            sess->turn_done = false;
-            speaking = false;
+        if (sess->turn_done) {
+            if (turn_done_since == 0) turn_done_since = now;
+            // turnComplete + playback drained -> Listening. If the buffer somehow never reports empty, give up
+            // waiting after 12 s (the ring holds ~10.9 s) so the eyes can never stay stuck.
+            if (!playing || now - turn_done_since > 12000) {
+                sess->turn_done = false;
+                turn_done_since = 0;
+                speaking = false;
+                set_state(State::kListening);
+                last_activity = now;
+            }
+        }
+
+        // Safety net: "Thinking" with no tool running and no audio for 8 s means the server has nothing more to say.
+        // (Tool calls run synchronously above, so none can be in flight here.)
+        if (cur_state == State::kThinking && !speaking && now - state_since > 8000) {
             set_state(State::kListening);
+            voice_seen = false;
             last_activity = now;
         }
 
