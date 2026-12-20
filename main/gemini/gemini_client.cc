@@ -14,8 +14,6 @@
 #include <esp_log.h>
 #include <mbedtls/base64.h>
 
-static const char* TAG = "GeminiClient";
-
 namespace {
 
 struct HttpDeleter {
@@ -51,11 +49,11 @@ void WriteWavHeader(uint8_t* h, uint32_t data_len, uint32_t rate) {
 
 std::string ReadBody(esp_http_client_handle_t c, size_t cap) {
     std::string s;
-    char buf[1024];
+    std::vector<char> buf(1024);   // heap, not stack: IDF builds with -Wframe-larger-than=1536 as an error
     while (s.size() < cap) {
-        int r = esp_http_client_read(c, buf, sizeof(buf));
+        int r = esp_http_client_read(c, buf.data(), (int)buf.size());
         if (r <= 0) break;
-        s.append(buf, r);
+        s.append(buf.data(), r);
     }
     return s;
 }
@@ -185,13 +183,14 @@ bool GeminiClient::Speak(const std::string& text_in, const PcmSink& sink, std::s
         return false;
     }
 
-    uint8_t buf[2048];
+    std::vector<uint8_t> rx(2048);  // heap, not stack (frame-size limit)
+    uint8_t* buf = rx.data();
     int carry = -1;
     size_t total = 0;
     std::vector<int16_t> samples;
-    samples.reserve(sizeof(buf) / 2 + 2);
+    samples.reserve(rx.size() / 2 + 2);
     while (true) {
-        int r = esp_http_client_read(client.get(), reinterpret_cast<char*>(buf), sizeof(buf));
+        int r = esp_http_client_read(client.get(), reinterpret_cast<char*>(buf), (int)rx.size());
         if (r <= 0) break;
         samples.clear();
         size_t i = 0;
