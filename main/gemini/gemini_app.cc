@@ -67,6 +67,9 @@ static const char* TAG = "GeminiApp";
 #ifndef GEMINI_WIFI_LOST_MS
 #define GEMINI_WIFI_LOST_MS 30000           // no IP address for this long while idle = fatal Wi-Fi drop
 #endif
+#ifndef GEMINI_LCD_RST_GPIO
+#define GEMINI_LCD_RST_GPIO GPIO_NUM_3      // ST7789 RST (= DISPLAY_RST_PIN in the patched board config)
+#endif
 
 namespace {
 
@@ -365,10 +368,24 @@ void ShowHelp(const std::string& first = "") {
     if (xTaskCreate(HelpTask, "gemini_help", 4096, nullptr, 2, nullptr) != pdPASS) g_help_busy.store(false);
 }
 
+// ---- hardware-reset the ST7789 right before a software reboot into ANOTHER app / the default Chinese mode ----
+// CS is tied to GND on this TFT, so after esp_restart() the panel can keep showing white unless its RST pin is
+// pulsed. Only called on the way OUT of Gemini mode; Gemini mode's own display init is not touched.
+void PulseLcdReset() {
+    const gpio_num_t rst = GEMINI_LCD_RST_GPIO;
+    gpio_set_direction(rst, GPIO_MODE_OUTPUT);
+    gpio_set_level(rst, 0);
+    SleepMs(20);                       // RST low 20 ms
+    gpio_set_level(rst, 1);
+    SleepMs(120);                      // RST high 120 ms: panel finishes its internal reset
+}
+
 // ---- never restart while BOOT is held: GPIO0 low during reset can drop the chip into ROM download mode ----
-void RestartWhenReleased() {
+// reset_lcd = true for restarts that leave Gemini mode (default Chinese mode / boot menu).
+void RestartWhenReleased(bool reset_lcd = false) {
     for (int i = 0; i < 150 && Pressed(); i++) SleepMs(20);   // wait up to 3 s for release
     SleepMs(100);
+    if (reset_lcd) PulseLcdReset();
     esp_restart();
 }
 
@@ -399,7 +416,7 @@ bool RecoverRestart(const char* why) {
     ESP_LOGE(TAG, "%s: restarting once into the saved mode", why);
     Caption(std::string(why) + " - restarting", 2000);
     SleepMs(600);
-    RestartWhenReleased();   // does not return
+    RestartWhenReleased();   // does not return; stays in Gemini mode, so no LCD reset pulse here
     return true;
 }
 
@@ -588,7 +605,7 @@ void GoToBootMenu() {
         return;
     }
     ESP_LOGW(TAG, "returning to %s", GEMINI_MENU_PARTITION);
-    RestartWhenReleased();
+    RestartWhenReleased(true);        // leaving Gemini mode: hardware-reset the LCD first
 }
 
 // Always-on BOOT button watcher (both modes).
@@ -617,7 +634,9 @@ void ButtonWatcherTask(void*) {
             if (!menu_done && held >= GEMINI_TOGGLE_HOLD_MS && held < GEMINI_MENU_HOLD_MS) {
                 GeminiApp::SetGeminiSelected(!gemini_mode);
                 ESP_LOGW(TAG, "backend -> %s, restarting", gemini_mode ? "default" : "gemini");
-                RestartWhenReleased();
+                // Gemini -> default: pulse the LCD reset so the ST7789 wakes up cleanly in default Chinese mode.
+                // Default -> Gemini: Gemini mode initialises its own screen, so no pulse.
+                RestartWhenReleased(gemini_mode);
             }
         }
         SleepMs(20);
@@ -672,13 +691,14 @@ void GeminiApp::Run() {
     if (!g_audio_ok) ESP_LOGE(TAG, "GeminiAudio init failed (PSRAM?): Live and radio are disabled, /voice still works");
 
     Status("Connecting Wi-Fi");
-    InstallWifiPowerCap();                          // 13 dBm cap is applied as soon as the Wi-Fi radio starts
+    InstallWifiPowerCap();                          // the TX power cap is applied as soon as the Wi-Fi radio starts
     board.StartNetwork();
     for (int waited = 0; !HasIp() && waited < 60000; waited += 250) SleepMs(250);
     if (!HasIp()) {
         ESP_LOGE(TAG, "no Wi-Fi; falling back to default backend");
         Beep(codec, 300, 300); Beep(codec, 300, 300); Beep(codec, 300, 300);   // 3 low beeps = no Wi-Fi
         SetGeminiSelected(false);
+        PulseLcdReset();                            // switching to default Chinese mode: wake the ST7789 cleanly
         esp_restart();
     }
     ApplyWifiPowerCap();

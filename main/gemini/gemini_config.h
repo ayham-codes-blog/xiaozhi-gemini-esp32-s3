@@ -78,7 +78,7 @@
 #define GEMINI_BEEP_AMPLITUDE          4500    // was 9000
 
 // ---- power / stability (used by gemini_app.cc) ----
-#define GEMINI_WIFI_TX_POWER_QDBM      52      // esp_wifi_set_max_tx_power unit is 0.25 dBm: 52 = 13 dBm
+#define GEMINI_WIFI_TX_POWER_QDBM      72      // esp_wifi_set_max_tx_power unit is 0.25 dBm: 72 = 18 dBm (was 52 = 13 dBm)
 #define GEMINI_BACKLIGHT_PERCENT       70
 #define GEMINI_HELP_MS                 6000    // BOOT shortcuts guide: how long it stays on screen
 
@@ -116,7 +116,7 @@ static_assert(GEMINI_VOLUME_PERCENT >= 0 && GEMINI_VOLUME_PERCENT <= 100, "volum
 #define GEMINI_LCD_H                   240
 #define GEMINI_EYES_FRAME_MS           33      // ~30 fps animation timer while nothing is playing
 #define GEMINI_EYES_FRAME_PLAYING_MS   100     // ~10 fps while audio plays, so SPI DMA never starves I2S
-#define GEMINI_EYE_COLOR               0x3DB8FF   // bright sky blue (#3DB8FF), true RGB
+#define GEMINI_EYE_COLOR               0x3DB8FF   // bright sky blue (#3DB8FF), true RGB (panel is set to BGR order by gemini_patch.py)
 #define GEMINI_EYE_W                   84
 #define GEMINI_EYE_H                   104
 #define GEMINI_EYE_GAP                 52      // space between the two eyes

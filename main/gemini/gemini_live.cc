@@ -318,6 +318,10 @@ struct Sess {
         std::lock_guard<std::mutex> l(mu);
         return error;
     }
+    void ClearError() {
+        std::lock_guard<std::mutex> l(mu);
+        error.clear();
+    }
 };
 
 constexpr size_t kMsgCap = GEMINI_WS_MAX_MSG_BYTES;
@@ -423,12 +427,14 @@ void WsEvent(void* arg, esp_event_base_t, int32_t id, void* data) {
             s->closed.store(true);
             break;
         case WEBSOCKET_EVENT_ERROR: {
-            char b[96];
+            char b[120];
             if (d && d->error_handle.error_type == WEBSOCKET_ERROR_TYPE_HANDSHAKE) {
                 snprintf(b, sizeof(b), "WS handshake HTTP %d", d->error_handle.esp_ws_handshake_status_code);
             } else if (d) {
-                snprintf(b, sizeof(b), "WS error type %d tls 0x%x", (int)d->error_handle.error_type,
-                         (unsigned)d->error_handle.esp_tls_last_esp_err);
+                // tls = esp-tls error, stack = mbedTLS error, sock = socket errno: tells TLS/DNS/TCP failures apart
+                snprintf(b, sizeof(b), "WS error type %d tls 0x%x stack 0x%x sock %d",
+                         (int)d->error_handle.error_type, (unsigned)d->error_handle.esp_tls_last_esp_err,
+                         (unsigned)d->error_handle.esp_tls_stack_err, (int)d->error_handle.esp_transport_sock_errno);
             } else {
                 snprintf(b, sizeof(b), "WS error");
             }
@@ -555,6 +561,8 @@ bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now
         return false;
     }
     ESP_LOGW(TAG, "token ok: voice=%s language=%s", L.tok.voice.c_str(), L.tok.language.c_str());
+    // The ws_url from the Worker has no secret in it (the access_token is appended below), so it is safe to log.
+    ESP_LOGW(TAG, "ws url: %s (token %u chars)", L.tok.ws_url.c_str(), (unsigned)L.tok.token.size());
 
     L.sess = std::make_unique<Sess>();
     Sess* s = L.sess.get();
@@ -563,32 +571,53 @@ bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now
     if (!s->msg || !s->pcm) { *err = "out of memory (ws buffers)"; return false; }
 
     const std::string url = L.tok.ws_url + "?access_token=" + PercentEncode(L.tok.token);
-    esp_websocket_client_config_t cfg = {};
-    cfg.uri = url.c_str();
-    cfg.buffer_size = GEMINI_WS_BUFFER_SIZE;
-    cfg.task_stack = std::max(GEMINI_WS_TASK_STACK, 10240);   // the TLS handshake runs in this task
-    cfg.task_prio = 5;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.network_timeout_ms = GEMINI_WS_CONNECT_TIMEOUT_MS;
-    cfg.disable_auto_reconnect = true;
-    cfg.ping_interval_sec = 10;
 
-    s->ws = esp_websocket_client_init(&cfg);
-    if (!s->ws) { *err = "ws init failed"; return false; }
-    esp_websocket_register_events(s->ws, WEBSOCKET_EVENT_ANY, WsEvent, s);
+    // Up to two connect attempts: a quick failure (error event right away, before any timeout) gets one clean retry
+    // with a brand-new client; a timeout is not retried so the user never waits twice as long.
+    bool linked = false;
+    for (int attempt = 0; attempt < 2 && !linked; attempt++) {
+        if (attempt > 0) {
+            ESP_LOGW(TAG, "WS connect retry after: %s", err->c_str());
+            DelayMs(400);
+            s->closed.store(false);
+            s->connected.store(false);
+            s->ClearError();
+        }
 
-    if (esp_websocket_client_start(s->ws) != ESP_OK) {
-        *err = "ws start failed";
-        CloseLink(L);
-        return false;
-    }
-    for (int w = 0; w < GEMINI_WS_CONNECT_TIMEOUT_MS / 20 + 50 && !s->connected && !s->closed; w++) DelayMs(20);
-    if (!s->connected) {
+        esp_websocket_client_config_t cfg = {};
+        cfg.uri = url.c_str();
+        cfg.transport = WEBSOCKET_TRANSPORT_OVER_SSL;            // wss:// explicitly (never plain TCP)
+        cfg.buffer_size = GEMINI_WS_BUFFER_SIZE;
+        cfg.task_stack = std::max(GEMINI_WS_TASK_STACK, 10240);   // the TLS handshake runs in this task
+        cfg.task_prio = 5;
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;           // Mozilla root bundle (same as the working HTTPS calls)
+        cfg.use_global_ca_store = false;
+        cfg.skip_cert_common_name_check = false;
+        cfg.network_timeout_ms = GEMINI_WS_CONNECT_TIMEOUT_MS;
+        cfg.reconnect_timeout_ms = GEMINI_WS_CONNECT_TIMEOUT_MS;
+        cfg.disable_auto_reconnect = true;
+        cfg.ping_interval_sec = 10;
+
+        s->ws = esp_websocket_client_init(&cfg);
+        if (!s->ws) { *err = "ws init failed"; return false; }
+        esp_websocket_register_events(s->ws, WEBSOCKET_EVENT_ANY, WsEvent, s);
+
+        if (esp_websocket_client_start(s->ws) != ESP_OK) {
+            *err = "ws start failed";
+            CloseLink(L);
+            return false;
+        }
+        for (int w = 0; w < GEMINI_WS_CONNECT_TIMEOUT_MS / 20 + 50 && !s->connected && !s->closed; w++) DelayMs(20);
+        if (s->connected) {
+            linked = true;
+            break;
+        }
         const std::string e = s->GetError();
         *err = e.empty() ? "WS connect timeout" : e;
         CloseLink(L);
-        return false;
+        if (e.empty()) return false;       // timeout: do not retry
     }
+    if (!linked) return false;
 
     if (esp_websocket_client_send_text(s->ws, L.tok.setup_json.c_str(), (int)L.tok.setup_json.size(),
                                        pdMS_TO_TICKS(5000)) < 0) {
