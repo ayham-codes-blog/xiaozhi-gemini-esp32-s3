@@ -14,6 +14,9 @@ CONFIG_ESP_ERR_TO_NAME_LOOKUP=n
 # ---- TLS to Cloudflare ----
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 
+# ---- Bluetooth stays OFF in this firmware (your pairings live in the shared nvs) ----
+CONFIG_BT_ENABLED=n
+
 # ---- Gemini mode runs its loop on the main task ----
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 
