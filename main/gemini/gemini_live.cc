@@ -1,0 +1,698 @@
+#include "gemini_live.h"
+#include "gemini_audio.h"
+#include "gemini_config.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <cJSON.h>
+#include <esp_crt_bundle.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_websocket_client.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <mbedtls/base64.h>
+
+#if __has_include("audio_codec.h")
+#include "audio_codec.h"
+#else
+#include "audio/audio_codec.h"
+#endif
+
+static const char* TAG = "GeminiLive";
+
+#ifndef GEMINI_ECHO_HOLD_MS
+#define GEMINI_ECHO_HOLD_MS 350      // keep the mic muted this long after the speaker stops (room echo tail)
+#endif
+
+static_assert(GEMINI_MIC_RATE == 16000, "the mic frame JSON below declares audio/pcm;rate=16000");
+
+namespace {
+
+int64_t NowMs() { return esp_timer_get_time() / 1000; }
+void DelayMs(int ms) { vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(ms))); }
+
+std::string Ascii(const std::string& in, size_t max) {
+    std::string o;
+    for (unsigned char c : in) {
+        if (o.size() >= max) break;
+        o += (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    return o;
+}
+
+struct PsramDeleter {
+    void operator()(void* p) const { heap_caps_free(p); }
+};
+using PsramBuf = std::unique_ptr<uint8_t, PsramDeleter>;
+PsramBuf PsramAlloc(size_t n) {
+    return PsramBuf(static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+}
+
+// ------------------------------------------------------------------ HTTP to the worker
+struct HttpDeleter {
+    void operator()(esp_http_client* c) const {
+        if (c) {
+            esp_http_client_close(c);
+            esp_http_client_cleanup(c);
+        }
+    }
+};
+using HttpPtr = std::unique_ptr<esp_http_client, HttpDeleter>;
+
+std::string ReadBody(esp_http_client_handle_t c, size_t cap) {
+    std::string s;
+    std::vector<char> buf(2048);   // heap, not stack (-Wframe-larger-than)
+    while (s.size() < cap) {
+        int r = esp_http_client_read(c, buf.data(), (int)buf.size());
+        if (r <= 0) break;
+        s.append(buf.data(), (size_t)r);
+    }
+    return s;
+}
+
+std::string ErrorFromBody(const std::string& body, int status) {
+    std::string msg;
+    cJSON* j = cJSON_Parse(body.c_str());
+    if (j) {
+        cJSON* m = cJSON_GetObjectItem(j, "message");
+        if (cJSON_IsString(m) && m->valuestring) msg = m->valuestring;
+        cJSON_Delete(j);
+    }
+    if (msg.empty()) msg = body.substr(0, 120);
+    return "HTTP " + std::to_string(status) + ": " + Ascii(msg, 110);
+}
+
+// POST JSON to <worker><path>. Returns true if the request completed (status/resp valid).
+bool HttpPostJson(const char* path, const std::string& body, size_t resp_cap, int* status, std::string* resp,
+                  std::string* err) {
+    const std::string url = std::string(GEMINI_WORKER_URL) + path;
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.method = HTTP_METHOD_POST;
+    cfg.timeout_ms = GEMINI_TOKEN_TIMEOUT_MS;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.buffer_size = 4096;
+    cfg.buffer_size_tx = 1024;
+
+    HttpPtr c(esp_http_client_init(&cfg));
+    if (!c) { *err = "http init failed"; return false; }
+    esp_http_client_set_header(c.get(), "Content-Type", "application/json");
+    esp_http_client_set_header(c.get(), "X-Device-Token", GEMINI_DEVICE_TOKEN);
+
+    esp_err_t oe = esp_http_client_open(c.get(), (int)body.size());
+    if (oe != ESP_OK) {
+        char b[64];
+        snprintf(b, sizeof(b), "connect/TLS failed (0x%x)", (unsigned)oe);
+        *err = b;
+        return false;
+    }
+    size_t off = 0;
+    while (off < body.size()) {
+        int w = esp_http_client_write(c.get(), body.data() + off, (int)std::min<size_t>(body.size() - off, 1024));
+        if (w <= 0) { *err = "send failed"; return false; }
+        off += (size_t)w;
+    }
+    if (esp_http_client_fetch_headers(c.get()) == -1) { *err = "no response/timeout"; return false; }
+    *status = esp_http_client_get_status_code(c.get());
+    *resp = ReadBody(c.get(), resp_cap);
+    return true;
+}
+
+struct Station {
+    std::string id, name, url;
+};
+
+struct TokenInfo {
+    std::string token, ws_url, setup_json;
+    std::vector<Station> stations;
+};
+
+std::string PercentEncode(const std::string& in) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string o;
+    for (unsigned char c : in) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~' || c == '/') {
+            o += (char)c;
+        } else {
+            o += '%';
+            o += hex[c >> 4];
+            o += hex[c & 15];
+        }
+    }
+    return o;
+}
+
+bool FetchToken(TokenInfo* out, std::string* err) {
+    const std::string req = std::string("{\"voice\":\"") + GEMINI_VOICE + "\"}";
+    int status = 0;
+    std::string resp;
+    if (!HttpPostJson(GEMINI_TOKEN_PATH, req, GEMINI_TOKEN_RESP_MAX, &status, &resp, err)) return false;
+    if (status != 200) {
+        *err = "token " + ErrorFromBody(resp, status);
+        return false;
+    }
+    cJSON* j = cJSON_Parse(resp.c_str());
+    if (!j) { *err = "token: bad JSON"; return false; }
+    bool ok = false;
+    cJSON* tok = cJSON_GetObjectItem(j, "token");
+    cJSON* ws = cJSON_GetObjectItem(j, "ws_url");
+    cJSON* setup = cJSON_GetObjectItem(j, "setup");
+    if (cJSON_IsString(tok) && tok->valuestring && cJSON_IsString(ws) && ws->valuestring && cJSON_IsObject(setup)) {
+        out->token = tok->valuestring;
+        out->ws_url = ws->valuestring;
+        char* s = cJSON_PrintUnformatted(setup);
+        if (s) {
+            out->setup_json = s;
+            cJSON_free(s);
+            ok = true;
+        }
+        cJSON* st = cJSON_GetObjectItem(j, "stations");
+        cJSON* it = nullptr;
+        cJSON_ArrayForEach(it, st) {
+            cJSON* id = cJSON_GetObjectItem(it, "id");
+            cJSON* nm = cJSON_GetObjectItem(it, "name");
+            cJSON* ur = cJSON_GetObjectItem(it, "url");
+            if (cJSON_IsString(id) && cJSON_IsString(ur) && id->valuestring && ur->valuestring) {
+                out->stations.push_back({id->valuestring, cJSON_IsString(nm) && nm->valuestring ? nm->valuestring : id->valuestring,
+                                         ur->valuestring});
+            }
+        }
+    }
+    cJSON_Delete(j);
+    if (!ok) *err = "token: incomplete reply";
+    return ok;
+}
+
+// Worker /memory call used by the save_memory / recall_memory tools. Always returns text for the model.
+std::string MemoryCall(const char* action, const std::string& text) {
+    cJSON* r = cJSON_CreateObject();
+    cJSON_AddStringToObject(r, "action", action);
+    if (!text.empty()) cJSON_AddStringToObject(r, "text", text.c_str());
+    char* s = cJSON_PrintUnformatted(r);
+    cJSON_Delete(r);
+    if (!s) return "Memory is unavailable right now.";
+    std::string body = s;
+    cJSON_free(s);
+
+    int status = 0;
+    std::string resp, err;
+    if (!HttpPostJson(GEMINI_MEMORY_PATH, body, 8192, &status, &resp, &err) || status != 200) {
+        ESP_LOGW(TAG, "memory %s failed: %s", action, err.c_str());
+        return "Memory is unavailable right now.";
+    }
+    std::string msg = "Done.";
+    cJSON* j = cJSON_Parse(resp.c_str());
+    if (j) {
+        cJSON* m = cJSON_GetObjectItem(j, "message");
+        if (cJSON_IsString(m) && m->valuestring && m->valuestring[0]) msg = m->valuestring;
+        cJSON_Delete(j);
+    }
+    return msg;
+}
+
+// ------------------------------------------------------------------ WebSocket session state
+struct Tool {
+    std::string id, name, arg;
+};
+
+struct Sess {
+    esp_websocket_client_handle_t ws = nullptr;
+    std::atomic<bool> connected{false};
+    std::atomic<bool> closed{false};
+    std::atomic<bool> setup_done{false};
+    std::atomic<bool> goaway{false};
+    std::atomic<bool> turn_done{false};
+    std::atomic<bool> speak_started{false};
+    std::atomic<bool> tool_seen{false};
+
+    std::mutex mu;                 // guards error + tools
+    std::string error;
+    std::vector<Tool> tools;
+
+    // WebSocket-task only
+    PsramBuf msg;                  // reassembly buffer
+    size_t msg_len = 0;
+    bool overflow = false;
+    PsramBuf pcm;                  // base64-decode scratch
+
+    void SetError(const std::string& e) {
+        std::lock_guard<std::mutex> l(mu);
+        if (error.empty()) error = e;
+    }
+    std::string GetError() {
+        std::lock_guard<std::mutex> l(mu);
+        return error;
+    }
+};
+
+constexpr size_t kMsgCap = GEMINI_WS_MAX_MSG_BYTES;
+constexpr size_t kPcmCap = (GEMINI_WS_MAX_MSG_BYTES / 4) * 3 + 16;
+
+// true if "key": true appears in msg (tolerates spaces)
+bool FlagTrue(const char* msg, const char* key) {
+    std::string pat = std::string("\"") + key + "\"";
+    const char* p = strstr(msg, pat.c_str());
+    if (!p) return false;
+    p += pat.size();
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return strncmp(p, "true", 4) == 0;
+}
+
+// Decodes every inlineData block and pushes the PCM into the jitter buffer.
+size_t HandleAudio(Sess* s, const char* msg) {
+    size_t total = 0;
+    const char* p = msg;
+    while ((p = strstr(p, "\"inlineData\"")) != nullptr) {
+        const char* k = strstr(p, "\"data\"");
+        if (!k) break;
+        k += 6;
+        while (*k == ' ' || *k == ':' || *k == '\t') k++;
+        if (*k != '"') { p = k; continue; }
+        k++;
+        const char* e = strchr(k, '"');
+        if (!e) break;
+        size_t olen = 0;
+        if (mbedtls_base64_decode(s->pcm.get(), kPcmCap, &olen, reinterpret_cast<const unsigned char*>(k),
+                                  (size_t)(e - k)) == 0 &&
+            olen >= 2) {
+            if (!s->speak_started.load()) s->speak_started.store(true);
+            GeminiAudio::Write(reinterpret_cast<const int16_t*>(s->pcm.get()), olen / 2, 3000);
+            total += olen / 2;
+        }
+        p = e + 1;
+    }
+    return total;
+}
+
+void ParseTools(Sess* s, const char* msg, size_t len) {
+    cJSON* j = cJSON_ParseWithLength(msg, len);
+    if (!j) return;
+    cJSON* tc = cJSON_GetObjectItem(j, "toolCall");
+    cJSON* calls = tc ? cJSON_GetObjectItem(tc, "functionCalls") : nullptr;
+    cJSON* c = nullptr;
+    cJSON_ArrayForEach(c, calls) {
+        cJSON* id = cJSON_GetObjectItem(c, "id");
+        cJSON* nm = cJSON_GetObjectItem(c, "name");
+        cJSON* args = cJSON_GetObjectItem(c, "args");
+        if (!cJSON_IsString(nm) || !nm->valuestring) continue;
+        Tool t;
+        t.id = cJSON_IsString(id) && id->valuestring ? id->valuestring : "";
+        t.name = nm->valuestring;
+        if (cJSON_IsObject(args)) {
+            for (cJSON* a = args->child; a; a = a->next) {
+                if (cJSON_IsString(a) && a->valuestring) {
+                    t.arg = a->valuestring;
+                    break;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> l(s->mu);
+        s->tools.push_back(std::move(t));
+        s->tool_seen.store(true);
+    }
+    cJSON_Delete(j);
+}
+
+void HandleMessage(Sess* s, const char* msg, size_t len) {
+    if (!s->setup_done.load()) {
+        if (strstr(msg, "\"setupComplete\"")) s->setup_done.store(true);
+        return;
+    }
+    if (strstr(msg, "\"inlineData\"")) HandleAudio(s, msg);
+    if (FlagTrue(msg, "interrupted")) GeminiAudio::Flush();
+    if (FlagTrue(msg, "turnComplete")) {
+        GeminiAudio::EndOfTurn();
+        s->turn_done.store(true);
+    }
+    if (len < 24 * 1024 && strstr(msg, "\"toolCall\"")) ParseTools(s, msg, len);
+    if (strstr(msg, "\"goAway\"")) s->goaway.store(true);
+}
+
+void WsEvent(void* arg, esp_event_base_t, int32_t id, void* data) {
+    Sess* s = static_cast<Sess*>(arg);
+    auto* d = static_cast<esp_websocket_event_data_t*>(data);
+    switch (id) {
+        case WEBSOCKET_EVENT_CONNECTED:
+            s->connected.store(true);
+            break;
+        case WEBSOCKET_EVENT_DISCONNECTED:
+        case WEBSOCKET_EVENT_CLOSED:
+            s->closed.store(true);
+            break;
+        case WEBSOCKET_EVENT_ERROR: {
+            char b[96];
+            if (d && d->error_handle.error_type == WEBSOCKET_ERROR_TYPE_HANDSHAKE) {
+                snprintf(b, sizeof(b), "WS handshake HTTP %d", d->error_handle.esp_ws_handshake_status_code);
+            } else if (d) {
+                snprintf(b, sizeof(b), "WS error type %d tls 0x%x", (int)d->error_handle.error_type,
+                         (unsigned)d->error_handle.esp_tls_last_esp_err);
+            } else {
+                snprintf(b, sizeof(b), "WS error");
+            }
+            s->SetError(b);
+            s->closed.store(true);
+            break;
+        }
+        case WEBSOCKET_EVENT_DATA: {
+            if (!d) break;
+            if (d->op_code == 0x8) {                         // close frame: 2-byte code + reason text
+                if (d->data_len >= 2 && d->data_ptr) {
+                    const unsigned char* p = reinterpret_cast<const unsigned char*>(d->data_ptr);
+                    char b[140];
+                    snprintf(b, sizeof(b), "closed %d: %s", (p[0] << 8) | p[1],
+                             Ascii(std::string(d->data_ptr + 2, (size_t)d->data_len - 2), 100).c_str());
+                    s->SetError(b);
+                }
+                s->closed.store(true);
+                break;
+            }
+            if (d->op_code != 0x1 && d->op_code != 0x2 && d->op_code != 0x0) break;   // ping/pong
+            if (!s->msg) break;
+            if (d->payload_offset == 0 && d->op_code != 0x0) {
+                s->msg_len = 0;
+                s->overflow = false;
+            }
+            if (!s->overflow) {
+                if (s->msg_len + (size_t)d->data_len > kMsgCap) {
+                    s->overflow = true;
+                } else if (d->data_len > 0 && d->data_ptr) {
+                    memcpy(s->msg.get() + s->msg_len, d->data_ptr, (size_t)d->data_len);
+                    s->msg_len += (size_t)d->data_len;
+                }
+            }
+            if (d->fin && d->payload_offset + d->data_len >= d->payload_len) {
+                if (!s->overflow) {
+                    s->msg.get()[s->msg_len] = 0;
+                    HandleMessage(s, reinterpret_cast<const char*>(s->msg.get()), s->msg_len);
+                } else {
+                    ESP_LOGW(TAG, "dropped an oversized message");
+                }
+                s->msg_len = 0;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+std::string BuildToolResponse(const Tool& t, const std::string& result) {
+    cJSON* root = cJSON_CreateObject();
+    cJSON* tr = cJSON_AddObjectToObject(root, "toolResponse");
+    cJSON* arr = cJSON_AddArrayToObject(tr, "functionResponses");
+    cJSON* fr = cJSON_CreateObject();
+    cJSON_AddStringToObject(fr, "id", t.id.c_str());
+    cJSON_AddStringToObject(fr, "name", t.name.c_str());
+    cJSON* resp = cJSON_AddObjectToObject(fr, "response");
+    cJSON_AddStringToObject(resp, "result", result.c_str());
+    cJSON_AddItemToArray(arr, fr);
+    char* s = cJSON_PrintUnformatted(root);
+    std::string out = s ? s : "";
+    if (s) cJSON_free(s);
+    cJSON_Delete(root);
+    return out;
+}
+
+size_t Resample(const int16_t* in, size_t n, int in_rate, int16_t* out, size_t cap, int out_rate) {
+    if (n == 0 || cap == 0) return 0;
+    if (in_rate == out_rate) {
+        const size_t c = std::min(n, cap);
+        memcpy(out, in, c * 2);
+        return c;
+    }
+    size_t outn = (size_t)((uint64_t)n * out_rate / in_rate);
+    outn = std::min(outn, cap);
+    const float ratio = (float)in_rate / (float)out_rate;
+    for (size_t i = 0; i < outn; i++) {
+        const float pos = (float)i * ratio;
+        const size_t idx = (size_t)pos;
+        const float frac = pos - (float)idx;
+        const int s0 = in[std::min(idx, n - 1)];
+        const int s1 = in[std::min(idx + 1, n - 1)];
+        out[i] = (int16_t)(s0 + (int)((float)(s1 - s0) * frac));
+    }
+    return outn;
+}
+
+const char kMicPrefix[] = "{\"realtimeInput\":{\"audio\":{\"data\":\"";
+const char kMicSuffix[] = "\",\"mimeType\":\"audio/pcm;rate=16000\"}}}";
+
+}  // namespace
+
+GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
+                                          const std::function<bool()>& stop_requested) {
+    Result res;
+    auto state = [&](State st) { if (ev.on_state) ev.on_state(st); };
+    auto status = [&](const std::string& t) { if (ev.on_status) ev.on_status(t); };
+
+    state(State::kConnecting);
+    status("Connecting...");
+
+    // ---- 1. token + setup from the worker ----
+    TokenInfo tok;
+    if (!FetchToken(&tok, &res.error)) {
+        res.error = Ascii(res.error, 110);
+        return res;
+    }
+    if (stop_requested()) { res.ok = true; return res; }
+
+    // ---- 2. WebSocket ----
+    auto sess = std::make_unique<Sess>();
+    sess->msg = PsramAlloc(kMsgCap + 1);
+    sess->pcm = PsramAlloc(kPcmCap);
+    if (!sess->msg || !sess->pcm) { res.error = "out of memory (ws buffers)"; return res; }
+
+    const std::string url = tok.ws_url + "?access_token=" + PercentEncode(tok.token);
+    esp_websocket_client_config_t cfg = {};
+    cfg.uri = url.c_str();
+    cfg.buffer_size = GEMINI_WS_BUFFER_SIZE;
+    cfg.task_stack = std::max(GEMINI_WS_TASK_STACK, 10240);   // the TLS handshake runs in this task
+    cfg.task_prio = 5;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.network_timeout_ms = GEMINI_WS_CONNECT_TIMEOUT_MS;
+    cfg.disable_auto_reconnect = true;
+    cfg.ping_interval_sec = 10;
+
+    sess->ws = esp_websocket_client_init(&cfg);
+    if (!sess->ws) { res.error = "ws init failed"; return res; }
+    esp_websocket_register_events(sess->ws, WEBSOCKET_EVENT_ANY, WsEvent, sess.get());
+
+    auto teardown = [&]() {
+        if (sess->ws) {
+            esp_websocket_client_close(sess->ws, pdMS_TO_TICKS(1000));
+            esp_websocket_client_destroy(sess->ws);
+            sess->ws = nullptr;
+        }
+    };
+
+    if (esp_websocket_client_start(sess->ws) != ESP_OK) {
+        res.error = "ws start failed";
+        teardown();
+        return res;
+    }
+    for (int w = 0; w < GEMINI_WS_CONNECT_TIMEOUT_MS / 20 + 50 && !sess->connected && !sess->closed; w++) DelayMs(20);
+    if (!sess->connected) {
+        const std::string e = sess->GetError();
+        res.error = e.empty() ? "WS connect timeout" : e;
+        teardown();
+        return res;
+    }
+
+    // ---- 3. setup handshake ----
+    if (esp_websocket_client_send_text(sess->ws, tok.setup_json.c_str(), (int)tok.setup_json.size(),
+                                       pdMS_TO_TICKS(5000)) < 0) {
+        res.error = "setup send failed";
+        teardown();
+        return res;
+    }
+    for (int w = 0; w < 8000 / 20 && !sess->setup_done && !sess->closed; w++) DelayMs(20);
+    if (!sess->setup_done) {
+        const std::string e = sess->GetError();
+        res.error = e.empty() ? "no setupComplete (bad model name?)" : e;
+        teardown();
+        return res;
+    }
+    res.opened = true;
+    ESP_LOGW(TAG, "Live session open");
+
+    // ---- 4. conversation loop ----
+    GeminiAudio::Begin();
+    codec->EnableInput(true);
+
+    const int in_rate = codec->input_sample_rate() > 0 ? codec->input_sample_rate() : GEMINI_MIC_RATE;
+    const int ch = std::max(1, codec->input_channels());
+    const size_t frame = (size_t)in_rate * GEMINI_MIC_CHUNK_MS / 1000;
+    const size_t out_cap = (size_t)GEMINI_MIC_RATE * GEMINI_MIC_CHUNK_MS / 1000 + 16;
+    const size_t b64_cap = 4 * ((out_cap * 2 + 2) / 3) + 8;
+    std::vector<int16_t> raw(frame * (size_t)ch);
+    std::vector<int16_t> mono(frame);
+    std::vector<int16_t> mic16(out_cap);
+    std::vector<char> json(sizeof(kMicPrefix) + b64_cap + sizeof(kMicSuffix));
+    memcpy(json.data(), kMicPrefix, sizeof(kMicPrefix) - 1);
+
+    state(State::kListening);
+    status("");
+
+    const int64_t t_start = NowMs();
+    int64_t last_activity = t_start;
+    int64_t last_voice = 0;
+    int64_t last_play = 0;
+    bool voice_seen = false;
+    bool speaking = false;
+    bool user_stop = false;
+    int fails = 0;
+    State cur_state = State::kListening;
+    auto set_state = [&](State st) {
+        if (st != cur_state) {
+            cur_state = st;
+            state(st);
+        }
+    };
+
+    while (true) {
+        const int64_t now = NowMs();
+        if (stop_requested()) { user_stop = true; break; }
+        if (sess->closed || sess->goaway) break;
+        if (now - t_start > GEMINI_LIVE_MAX_SESSION_MS) { res.idle_end = true; break; }
+
+        // -- tool calls queued by the WebSocket task --
+        std::vector<Tool> tools;
+        if (sess->tool_seen.exchange(false)) {
+            std::lock_guard<std::mutex> l(sess->mu);
+            tools.swap(sess->tools);
+        }
+        for (const Tool& t : tools) {
+            if (!speaking) set_state(State::kThinking);
+            std::string result = "ok";
+            if (t.name == "set_emotion") {
+                if (ev.on_emotion) ev.on_emotion(t.arg);
+            } else if (t.name == "save_memory") {
+                result = MemoryCall("save", t.arg);
+            } else if (t.name == "recall_memory") {
+                result = MemoryCall("recall", "");
+            } else if (t.name == "play_radio") {
+                const Station* found = nullptr;
+                for (const Station& st : tok.stations) {
+                    if (st.id == t.arg) { found = &st; break; }
+                }
+                if (found) {
+                    res.radio = true;
+                    res.radio_name = found->name;
+                    res.radio_url = found->url;
+                    result = "Starting " + found->name;
+                } else {
+                    result = "Unknown station";
+                }
+            } else {
+                result = "Unknown tool";
+            }
+            const std::string reply = BuildToolResponse(t, result);
+            esp_websocket_client_send_text(sess->ws, reply.c_str(), (int)reply.size(), pdMS_TO_TICKS(3000));
+            last_activity = NowMs();
+        }
+        if (res.radio) break;
+
+        // -- model audio started / finished --
+        if (sess->speak_started.exchange(false)) {
+            speaking = true;
+            set_state(State::kSpeaking);
+            last_activity = now;
+        }
+        const bool playing = GeminiAudio::IsPlaying() || GeminiAudio::Buffered() > 0;
+        if (playing) {
+            last_play = now;
+            last_activity = now;
+        }
+        if (sess->turn_done && !playing) {
+            sess->turn_done = false;
+            speaking = false;
+            set_state(State::kListening);
+            last_activity = now;
+        }
+
+        // -- idle end --
+        if (!speaking && now - last_activity > GEMINI_LIVE_IDLE_MS) { res.idle_end = true; break; }
+
+        // -- microphone frame --
+        if (!codec->InputData(raw)) {
+            if (++fails > 200) { res.error = "mic read failed"; break; }
+            DelayMs(5);
+            continue;
+        }
+        fails = 0;
+        int64_t sum = 0;
+        for (size_t i = 0; i < frame; i++) {
+            const int16_t sv = raw[i * (size_t)ch];   // channel 0 = microphone
+            mono[i] = sv;
+            sum += sv < 0 ? -sv : sv;
+        }
+        const size_t n16 = Resample(mono.data(), frame, in_rate, mic16.data(), mic16.size(), GEMINI_MIC_RATE);
+
+        // Half-duplex: while the speaker is (or was just) playing, send silence so the model never hears itself.
+        const bool hold = playing || (now - last_play < GEMINI_ECHO_HOLD_MS);
+        if (hold) {
+            std::fill(mic16.begin(), mic16.begin() + (long)n16, (int16_t)0);
+        } else if ((int)(sum / (int64_t)frame) > GEMINI_VAD_THRESHOLD) {
+            last_voice = now;
+            last_activity = now;
+            voice_seen = true;
+        }
+        if (voice_seen && !speaking && cur_state == State::kListening && last_voice > 0 && now - last_voice > 600) {
+            set_state(State::kThinking);   // the user finished talking; the server is about to answer
+            voice_seen = false;
+        }
+
+        size_t olen = 0;
+        if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(json.data() + sizeof(kMicPrefix) - 1), b64_cap, &olen,
+                                  reinterpret_cast<const unsigned char*>(mic16.data()), n16 * 2) != 0) {
+            continue;
+        }
+        char* tail = json.data() + sizeof(kMicPrefix) - 1 + olen;
+        memcpy(tail, kMicSuffix, sizeof(kMicSuffix));   // includes the terminating NUL
+        const int total = (int)(sizeof(kMicPrefix) - 1 + olen + sizeof(kMicSuffix) - 1);
+        if (esp_websocket_client_send_text(sess->ws, json.data(), total, pdMS_TO_TICKS(2000)) < 0) {
+            if (sess->closed) break;
+        }
+    }
+
+    // ---- 5. wind down ----
+    codec->EnableInput(false);
+    const std::string ws_err = sess->GetError();
+    teardown();
+
+    if (user_stop || !res.error.empty()) {
+        GeminiAudio::Stop();                       // cut the sound immediately
+    } else {
+        GeminiAudio::EndOfTurn();                  // let the last words finish
+        GeminiAudio::WaitDrained(res.radio ? 6000 : 4000);
+        GeminiAudio::Stop();
+    }
+
+    if (res.error.empty()) {
+        if (user_stop || res.idle_end || res.radio) {
+            res.ok = true;
+        } else if (!ws_err.empty()) {
+            res.error = Ascii(ws_err, 110);        // server closed with a reason (quota, model, ...)
+        } else {
+            res.ok = true;                         // plain close / goAway
+        }
+    }
+    ESP_LOGW(TAG, "Live session ended: ok=%d idle=%d radio=%d err=%s", (int)res.ok, (int)res.idle_end, (int)res.radio,
+             res.error.c_str());
+    return res;
+}
