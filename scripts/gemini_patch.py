@@ -146,8 +146,10 @@ for src in sorted(cfg.parent.glob("*.cc")):
     code, n_rgb = re.subn(r"(\brgb_ele_order\s*=\s*)LCD_RGB_ELEMENT_ORDER_RGB", r"\g<1>LCD_RGB_ELEMENT_ORDER_BGR", code)
     src.write_text(code)
     print(f"{src.name}: spi_mode x{n_mode}, pclk_hz x{n_clk}, rgb_order->BGR x{n_rgb}")
-    if n_mode == 0 or n_clk == 0:
-        print(f"WARNING: SPI timing lines not found in {src.name}; display timing left as upstream")
+    if n_clk == 0:
+        print(f"WARNING: pclk_hz not found in {src.name}; SPI clock left as upstream")
+    if n_mode == 0:
+        print(f"note: {src.name} never sets spi_mode, so it is already mode 0 (matches your hub firmware)")
 
 used = {}
 for nm, v in final.items():
