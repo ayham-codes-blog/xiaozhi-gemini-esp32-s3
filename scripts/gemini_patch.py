@@ -46,7 +46,8 @@ else:
 # ---- 1b) component requirements for our sources (IDF 6.x no longer links every component into "main") ----
 NEEDED = [
     "esp_http_client", "esp-tls", "mbedtls", "app_update",
-    "cjson",                                # cJSON (worker replies, Live tool calls)
+    "esp_wifi",                            # Wi-Fi TX power cap (prevents 3.3V rail dips)
+    "cjson",                               # cJSON (worker replies, Live tool calls)
     "espressif__esp_websocket_client",     # Live API WebSocket (added to the manifest below)
     "espressif__esp_audio_codec",          # MP3/AAC radio decoding (already in the upstream manifest)
 ]
@@ -162,9 +163,7 @@ if missing:
     names = sorted(re.findall(r"#\s*define\s+(\w+)\s+GPIO_NUM_\w+", cfg.read_text()))
     sys.exit(f"ERROR: macros not found for {missing}. GPIO macros present in {cfg.name}: {names}")
 
-# ---- display: reproduce the settings proven in your ESP32S3-USB-Hub-BLE project ----
-# raw init there: 320x240 landscape (MADCTL 0x28 = swap XY + BGR), no mirroring, no colour inversion,
-# SPI mode 0 @ 40 MHz with CS tied to GND, backlight active-high.
+# ---- display: 320x240 landscape, native RGB order (no BGR swap) ----
 DISPLAY = {
     "DISPLAY_WIDTH": "320", "DISPLAY_HEIGHT": "240",
     "DISPLAY_OFFSET_X": "0", "DISPLAY_OFFSET_Y": "0",
@@ -176,25 +175,24 @@ for item in filter(None, (x.strip() for x in ov.split(";"))):
     k, v = item.split("=", 1)
     DISPLAY[k.strip()] = v.strip()
     print(f"override {k.strip()} = {v.strip()}")
-block = "\n// ---- Gemini build: display settings copied from the working USB-Hub firmware ----\n"
+block = "\n// ---- Gemini build: display settings ----\n"
 for k, v in DISPLAY.items():
     block += f"#undef {k}\n#define {k} {v}\n"
 text = text.rstrip("\n") + "\n" + block
 cfg.write_text(text)
 
-# SPI timing / colour order in the board source (upstream uses SPI mode 2 @ 80 MHz, which can give a white/garbled screen
-# on ILI9341-class modules with CS tied low). Use mode 0 @ 40 MHz like your working firmware.
+# SPI timing in the board source (upstream uses SPI mode 2 @ 80 MHz, which can give a white/garbled screen
+# on modules with CS tied low). Use mode 0 @ 40 MHz; keep native RGB order so blue renders as blue.
 for src in sorted(cfg.parent.glob("*.cc")):
     code = src.read_text()
     code, n_mode = re.subn(r"(\bspi_mode\s*=\s*)\d+", r"\g<1>0", code)
     code, n_clk = re.subn(r"(\bpclk_hz\s*=\s*)[^;,]+", r"\g<1>40 * 1000 * 1000", code)
-    code, n_rgb = re.subn(r"(\brgb_ele_order\s*=\s*)LCD_RGB_ELEMENT_ORDER_RGB", r"\g<1>LCD_RGB_ELEMENT_ORDER_BGR", code)
     src.write_text(code)
-    print(f"{src.name}: spi_mode x{n_mode}, pclk_hz x{n_clk}, rgb_order->BGR x{n_rgb}")
+    print(f"{src.name}: spi_mode x{n_mode}, pclk_hz x{n_clk}")
     if n_clk == 0:
         print(f"WARNING: pclk_hz not found in {src.name}; SPI clock left as upstream")
     if n_mode == 0:
-        print(f"note: {src.name} never sets spi_mode, so it is already mode 0 (matches your hub firmware)")
+        print(f"note: {src.name} never sets spi_mode, so it is already mode 0")
 
 used = {}
 for nm, v in final.items():
