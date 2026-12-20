@@ -35,11 +35,12 @@ extern "C" void app_main(void) {
         while (true) vTaskDelay(portMAX_DELAY);
     }
 
+    GeminiApp::StartButtonWatcher();   // both modes: backend switch + return to boot-menu
+
     if (GeminiApp::IsGeminiSelected()) {
         GeminiApp::Run();  // never returns
     }
 
-    GeminiApp::StartToggleWatcher();
     auto& app = Application::GetInstance();
     app.Initialize();
     app.Run();
