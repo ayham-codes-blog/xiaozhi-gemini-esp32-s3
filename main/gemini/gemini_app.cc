@@ -3,6 +3,7 @@
 #include "gemini_config.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -63,6 +64,24 @@ void InitButton() {
 void Status(const char* s) {
     auto* d = Board::GetInstance().GetDisplay();
     if (d) d->SetStatus(s);
+}
+
+// Audible feedback (the display may be unusable): short sine beep through the normal speaker path.
+void Beep(AudioCodec* codec, int freq_hz, int ms) {
+    const int rate = codec->output_sample_rate();
+    const size_t n = (size_t)rate * ms / 1000;
+    const size_t fade = (size_t)rate / 100;   // 10 ms fade in/out avoids clicks
+    std::vector<int16_t> pcm(n);
+    for (size_t i = 0; i < n; i++) {
+        float env = 1.0f;
+        if (i < fade) env = (float)i / (float)fade;
+        else if (n - i < fade) env = (float)(n - i) / (float)fade;
+        pcm[i] = (int16_t)(sinf(2.0f * 3.14159265f * (float)freq_hz * (float)i / (float)rate) * 9000.0f * env);
+    }
+    codec->EnableOutput(true);
+    codec->OutputData(pcm);
+    SleepMs(80);
+    codec->EnableOutput(false);
 }
 
 bool HasIp() {
@@ -149,8 +168,10 @@ void Converse(AudioCodec* codec) {
     if (!rec) { Status("Out of memory"); return; }
 
     Status("Listening...");
+    Beep(codec, 1000, 100);          // 1 beep = speak now
+    SleepMs(150);
     size_t n16 = Record(codec, rec.get(), cap16);
-    if (n16 < 4800) { Status("No speech"); SleepMs(800); Status("Gemini ready"); return; }
+    if (n16 < 4800) { Status("No speech"); Beep(codec, 500, 150); SleepMs(500); Status("Gemini ready"); return; }
 
     Status("Thinking...");
     auto r = GeminiClient::Chat(rec.get(), n16);
@@ -158,6 +179,7 @@ void Converse(AudioCodec* codec) {
     if (!r.ok) {
         ESP_LOGE(TAG, "chat failed: %s", r.error.c_str());
         Status("Chat error");
+        Beep(codec, 300, 400);           // long low beep = error
         SleepMs(1500);
         Status("Gemini ready");
         return;
@@ -181,6 +203,7 @@ void Converse(AudioCodec* codec) {
     if (!ok) {
         ESP_LOGE(TAG, "tts failed: %s", err.c_str());
         Status("TTS error");
+        Beep(codec, 300, 400);
         SleepMs(1500);
     }
     Status("Gemini ready");
@@ -212,11 +235,10 @@ void GoToBootMenu() {
 // Always-on BOOT button watcher (both modes).
 //   hold >= 5 s (while held)            -> back to boot-menu
 //   hold 1.5 s .. 5 s, then release     -> switch backend (default <-> gemini)
-//       in default mode only within the first 10 s after power-up, so normal chatting is never interrupted
+//       works at any time, in both modes
 void ButtonWatcherTask(void*) {
     InitButton();
     const bool gemini_mode = GeminiApp::IsGeminiSelected();
-    const int64_t boot_ms = NowMs();
     int64_t pressed_at = -1;
     bool menu_done = false;
     while (true) {
@@ -232,10 +254,8 @@ void ButtonWatcherTask(void*) {
             }
         } else if (pressed_at >= 0) {
             const int64_t held = now - pressed_at;
-            const bool in_window = (pressed_at - boot_ms) < GEMINI_TOGGLE_WINDOW_MS;
             pressed_at = -1;
-            if (!menu_done && held >= GEMINI_TOGGLE_HOLD_MS && held < GEMINI_MENU_HOLD_MS &&
-                (gemini_mode || in_window)) {
+            if (!menu_done && held >= GEMINI_TOGGLE_HOLD_MS && held < GEMINI_MENU_HOLD_MS) {
                 GeminiApp::SetGeminiSelected(!gemini_mode);
                 ESP_LOGW(TAG, "backend -> %s, restarting", gemini_mode ? "default" : "gemini");
                 RestartWhenReleased();
@@ -282,11 +302,14 @@ void GeminiApp::Run() {
     for (int waited = 0; !HasIp() && waited < 60000; waited += 250) SleepMs(250);
     if (!HasIp()) {
         ESP_LOGE(TAG, "no Wi-Fi; falling back to default backend");
+        Beep(codec, 300, 300); Beep(codec, 300, 300); Beep(codec, 300, 300);   // 3 low beeps = no Wi-Fi
         SetGeminiSelected(false);
         esp_restart();
     }
 
     Status("Gemini ready");
+    Beep(codec, 880, 120);               // rising 2 beeps = Gemini mode is up
+    Beep(codec, 1320, 120);
     ESP_LOGW(TAG, "Gemini mode ready. Short press BOOT = talk, hold 1.5-5 s = default backend, hold 5 s = boot menu.");
     while (true) {
         if (Pressed()) {
