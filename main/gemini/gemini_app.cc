@@ -1,11 +1,16 @@
 #include "gemini_app.h"
+#include "gemini_audio.h"
 #include "gemini_client.h"
 #include "gemini_config.h"
+#include "gemini_eyes.h"
+#include "gemini_live.h"
+#include "gemini_radio.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -56,6 +61,8 @@ namespace {
 
 const gpio_num_t kBtn = static_cast<gpio_num_t>(GEMINI_TOGGLE_GPIO);
 
+bool g_audio_ok = false;   // GeminiAudio::Init succeeded (needed for the Live path and radio)
+
 int64_t NowMs() { return esp_timer_get_time() / 1000; }
 void SleepMs(int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 bool Pressed() { return gpio_get_level(kBtn) == 0; }
@@ -65,12 +72,51 @@ void InitButton() {
     gpio_set_pull_mode(kBtn, GPIO_PULLUP_ONLY);
 }
 
+// Printable ASCII only, limited length: error text shown on the LCD can never be long or odd.
+std::string Brief(const std::string& in, size_t max) {
+    std::string o;
+    for (unsigned char c : in) {
+        if (o.size() >= max) break;
+        o += (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    return o;
+}
+
+// UTF-8 safe clip for reply text shown on the LCD.
+std::string Clip(const std::string& in, size_t max) {
+    if (in.size() <= max) return in;
+    size_t cut = max;
+    while (cut > 0 && (static_cast<uint8_t>(in[cut]) & 0xC0) == 0x80) cut--;
+    return in.substr(0, cut) + "...";
+}
+
 void Status(const char* s) {
     auto* d = Board::GetInstance().GetDisplay();
     if (d) d->SetStatus(s);
 }
 
+// One-line status: the eyes' caption when the eyes are up, otherwise the normal Xiaozhi status bar.
+void Caption(const std::string& s, int ms = 0) {
+    if (GeminiEyes::IsShown()) GeminiEyes::SetCaption(Brief(s, 48).c_str(), ms);
+    else Status(Brief(s, 60).c_str());
+}
+
+// Longer text (errors, replies). The default LCD font has no Arabic, so non-Latin text is not drawn over the eyes.
+void Detail(const char* role, const std::string& text, int ms = 0) {
+    if (GeminiEyes::IsShown()) {
+        size_t ascii = 0;
+        for (unsigned char c : text) if (c < 128) ascii++;
+        if (!text.empty() && ascii * 10 >= text.size() * 9) {
+            GeminiEyes::SetCaption(Brief(Clip(text, 44), 48).c_str(), ms);
+        }
+        return;
+    }
+    auto* d = Board::GetInstance().GetDisplay();
+    if (d) d->SetChatMessage(role, text.c_str());
+}
+
 // Audible feedback (the display may be unusable): short sine beep through the normal speaker path.
+// Only call while GeminiAudio has no open session (it owns the speaker during a session).
 void Beep(AudioCodec* codec, int freq_hz, int ms) {
     const int rate = codec->output_sample_rate();
     const size_t n = (size_t)rate * ms / 1000;
@@ -80,18 +126,12 @@ void Beep(AudioCodec* codec, int freq_hz, int ms) {
         float env = 1.0f;
         if (i < fade) env = (float)i / (float)fade;
         else if (n - i < fade) env = (float)(n - i) / (float)fade;
-        pcm[i] = (int16_t)(sinf(2.0f * 3.14159265f * (float)freq_hz * (float)i / (float)rate) * 9000.0f * env);
+        pcm[i] = (int16_t)(sinf(2.0f * 3.14159265f * (float)freq_hz * (float)i / (float)rate) * (float)GEMINI_BEEP_AMPLITUDE * env);
     }
     codec->EnableOutput(true);
     codec->OutputData(pcm);
     SleepMs(80);
     codec->EnableOutput(false);
-}
-
-// Detailed message in the main area of the screen (errors, replies).
-void Show(const char* role, const std::string& text) {
-    auto* d = Board::GetInstance().GetDisplay();
-    if (d) d->SetChatMessage(role, text.c_str());
 }
 
 // Xiaozhi normally gets the time from its own server during the OTA check, which Gemini mode skips.
@@ -155,24 +195,6 @@ std::string DescribeLastReset() {
     return m;
 }
 
-// Printable ASCII only, limited length: error text shown on the LCD can never be long or odd.
-std::string Brief(const std::string& in, size_t max) {
-    std::string o;
-    for (unsigned char c : in) {
-        if (o.size() >= max) break;
-        o += (c >= 32 && c < 127) ? (char)c : '?';
-    }
-    return o;
-}
-
-// UTF-8 safe clip for reply text shown on the LCD.
-std::string Clip(const std::string& in, size_t max) {
-    if (in.size() <= max) return in;
-    size_t cut = max;
-    while (cut > 0 && (static_cast<uint8_t>(in[cut]) & 0xC0) == 0x80) cut--;
-    return in.substr(0, cut) + "...";
-}
-
 bool HasIp() {
     esp_netif_t* n = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (!n) return false;
@@ -211,7 +233,7 @@ size_t Resample(const int16_t* in, size_t n, int in_rate, int16_t* out, size_t c
     return outn;
 }
 
-// Records until silence; returns number of 16 kHz mono samples written to out16.
+// Records until silence; returns number of 16 kHz mono samples written to out16.   (old /voice path)
 size_t Record(AudioCodec* codec, int16_t* out16, size_t cap16) {
     const int rate = codec->input_sample_rate();
     const int ch = std::max(1, codec->input_channels());
@@ -251,37 +273,64 @@ size_t Record(AudioCodec* codec, int16_t* out16, size_t cap16) {
     return Resample(native.get(), n, rate, out16, cap16, 16000);
 }
 
-void Converse(AudioCodec* codec) {
+// A short press of BOOT (released within GEMINI_TAP_MAX_MS). Poll() returns true once per tap.
+class Tap {
+public:
+    bool Poll() {
+        const int64_t now = NowMs();
+        if (Pressed()) {
+            if (down_ < 0) down_ = now;
+            return false;
+        }
+        if (down_ >= 0) {
+            const int64_t held = now - down_;
+            down_ = -1;
+            return held >= 40 && held < GEMINI_TAP_MAX_MS;
+        }
+        return false;
+    }
+
+private:
+    int64_t down_ = -1;
+};
+
+void EyesIdle() {
+    GeminiEyes::SetMode(EyeMode::kIdle);
+    GeminiEyes::SetEmotion(EyeEmotion::kNeutral);
+}
+
+// ---- old record-then-reply turn through the Worker's /voice route (fallback) ----
+void VoiceTurn(AudioCodec* codec) {
     const size_t cap16 = (size_t)16000 * GEMINI_MAX_RECORD_MS / 1000 + 1600;
     PsramPcm rec = AllocPcm(cap16);
-    if (!rec) { Status("Out of memory"); Show("system", "Out of memory"); return; }
+    if (!rec) { Caption("Out of memory", 3000); return; }
 
     SetStage("listen");
-    Status("Listening...");
-    Show("system", "Speak now...");
+    GeminiEyes::SetMode(EyeMode::kListening);
+    Caption("Listening...");
     Beep(codec, 1000, 100);          // 1 beep = speak now
     SleepMs(150);
     size_t n16 = Record(codec, rec.get(), cap16);
     if (n16 < 4800) {
         SetStage("idle");
-        Status("No speech");
-        Show("system", "No speech heard");
+        Caption("No speech", 2000);
         Beep(codec, 500, 150);
         SleepMs(500);
-        Status("Gemini ready");
+        EyesIdle();
         return;
     }
 
     SetStage("voice");
-    Status("Thinking...");
+    GeminiEyes::SetMode(EyeMode::kThinking);
+    Caption("Thinking...");
     const int out_rate = codec->output_sample_rate();
     std::vector<int16_t> out;
     bool playing = false;
 
     auto on_text = [&](const std::string& text) {
         ESP_LOGW(TAG, "reply: %s", text.c_str());
-        Show("assistant", Clip(text, 400));
-        Status("Speaking...");
+        Detail("assistant", Clip(text, 400), 6000);
+        GeminiEyes::SetMode(EyeMode::kSpeaking);
     };
     // PCM arrives in ~2 KB chunks and goes straight to the codec: no large audio buffer anywhere.
     auto sink = [&](const int16_t* pcm, size_t n, int rate) {
@@ -307,18 +356,92 @@ void Converse(AudioCodec* codec) {
 
     if (!r.ok) {
         ESP_LOGE(TAG, "voice failed: %s", r.error.c_str());
-        Status("Voice error");
-        Show("system", "Voice: " + Brief(r.error, 110));
+        GeminiEyes::SetMode(EyeMode::kError);
+        Detail("system", "Voice: " + Brief(r.error, 110), 5000);
         Beep(codec, 300, 400);       // long low beep = error
         SleepMs(1500);
     } else if (!r.tts_error.empty()) {
         ESP_LOGE(TAG, "no audio: %s", r.tts_error.c_str());
-        Status("No audio");
-        Show("assistant", Clip(r.reply_text, 300) + "\n[no audio: " + Brief(r.tts_error, 90) + "]");
+        Detail("assistant", Clip(r.reply_text, 300) + "\n[no audio: " + Brief(r.tts_error, 90) + "]", 6000);
         Beep(codec, 400, 250);
         SleepMs(1000);
     }
-    Status("Gemini ready");
+    EyesIdle();
+}
+
+// ---- internet radio until the user taps BOOT ----
+void PlayRadio(AudioCodec* codec, const std::string& name, const std::string& url) {
+    SetStage("radio");
+    GeminiEyes::SetMode(EyeMode::kRadio);
+    Tap tap;
+    auto rr = GeminiRadio::Play(url, name, [&] { return tap.Poll(); }, [](const std::string& s) { Caption(s); });
+    SetStage("idle");
+    if (!rr.ok) {
+        ESP_LOGE(TAG, "radio failed: %s", rr.error.c_str());
+        GeminiEyes::SetMode(EyeMode::kError);
+        Caption(rr.error, 5000);
+        Beep(codec, 300, 400);
+        SleepMs(1500);
+    }
+    EyesIdle();
+}
+
+// ---- one Live conversation (BOOT tap to start, BOOT tap or silence to end) ----
+void Conversation(AudioCodec* codec) {
+    if (!(GEMINI_LIVE_ENABLED && g_audio_ok)) {
+        VoiceTurn(codec);
+        return;
+    }
+
+    SetStage("live");
+    Beep(codec, 1000, 100);          // 1 beep = connecting / speak soon
+    Tap tap;
+
+    GeminiLive::Events ev;
+    ev.on_state = [](GeminiLive::State s) {
+        switch (s) {
+            case GeminiLive::State::kConnecting: GeminiEyes::SetMode(EyeMode::kThinking); break;
+            case GeminiLive::State::kListening:  GeminiEyes::SetMode(EyeMode::kListening); break;
+            case GeminiLive::State::kThinking:   GeminiEyes::SetMode(EyeMode::kThinking); break;
+            case GeminiLive::State::kSpeaking:   GeminiEyes::SetMode(EyeMode::kSpeaking); break;
+        }
+    };
+    ev.on_emotion = [](const std::string& e) { GeminiEyes::SetEmotion(e.c_str()); };
+    ev.on_status = [](const std::string& t) { Caption(t); };
+
+    GeminiLive::Result r = GeminiLive::RunSession(codec, ev, [&] { return tap.Poll(); });
+    SetStage("idle");
+    Caption("");
+
+    if (r.radio) {
+        PlayRadio(codec, r.radio_name, r.radio_url);
+        return;
+    }
+    if (!r.opened) {
+        ESP_LOGE(TAG, "live failed before opening: %s", r.error.c_str());
+        if (GEMINI_LIVE_FALLBACK_TO_VOICE) {
+            Caption("Live failed: " + r.error, 3000);
+            SleepMs(1200);
+            VoiceTurn(codec);                 // same tap, old record-then-reply path
+        } else {
+            GeminiEyes::SetMode(EyeMode::kError);
+            Caption("Live: " + r.error, 5000);
+            Beep(codec, 300, 400);
+            SleepMs(1500);
+            EyesIdle();
+        }
+        return;
+    }
+    if (!r.ok) {
+        ESP_LOGE(TAG, "live ended with error: %s", r.error.c_str());
+        GeminiEyes::SetMode(EyeMode::kError);
+        Caption(r.error, 5000);
+        Beep(codec, 300, 400);
+        SleepMs(1500);
+    } else {
+        Beep(codec, 600, 80);             // soft low beep = conversation ended
+    }
+    EyesIdle();
 }
 
 // Never restart while BOOT is held: GPIO0 low during reset can drop the chip into ROM download mode.
@@ -409,14 +532,18 @@ void GeminiApp::Run() {
     InitButton();
 
     // Application::Initialize() normally builds the on-screen layout; without it the LCD stays blank/white.
+    // (Done before anything else touches the display; the eyes are only added later, on top of this UI.)
     if (auto* d = board.GetDisplay()) d->SetupUI();
     const std::string last_reset = DescribeLastReset();
     if (!last_reset.empty()) {
         ESP_LOGW(TAG, "%s", last_reset.c_str());
-        Show("system", last_reset);
+        if (auto* d = board.GetDisplay()) d->SetChatMessage("system", last_reset.c_str());
     }
     SetStage("boot");
     codec->Start();
+    g_audio_ok = GeminiAudio::Init(codec);          // after Start(): applies the ~75% volume, starts the playback task
+    if (!g_audio_ok) ESP_LOGE(TAG, "GeminiAudio init failed (PSRAM?): Live and radio are disabled, /voice still works");
+
     Status("Connecting Wi-Fi");
     board.StartNetwork();
     for (int waited = 0; !HasIp() && waited < 60000; waited += 250) SleepMs(250);
@@ -435,21 +562,30 @@ void GeminiApp::Run() {
     ESP_LOGW(TAG, "clock: %04d-%02d-%02d (%s)", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, ntp_ok ? "NTP" : "build-time fallback");
 
     Status("Gemini ready");
+    if (GEMINI_EYES_ENABLED) {
+        if (GeminiEyes::Show()) EyesIdle();
+        else ESP_LOGW(TAG, "eyes unavailable; using the normal UI");
+    }
     {
         std::string ready = ntp_ok ? "Tap BOOT, then speak" : "Tap BOOT, then speak (clock: fallback)";
         if (!last_reset.empty()) ready = last_reset + "\n" + ready;
-        Show("system", ready);
+        if (GeminiEyes::IsShown()) {
+            Caption(last_reset.empty() ? ready : last_reset, 8000);
+        } else {
+            Detail("system", ready);
+        }
     }
     SetStage("idle");
     Beep(codec, 880, 120);               // rising 2 beeps = Gemini mode is up
     Beep(codec, 1320, 120);
-    ESP_LOGW(TAG, "Gemini mode ready. Short press BOOT = talk, hold 1.5-5 s = default backend, hold 5 s = boot menu.");
+    ESP_LOGW(TAG, "Gemini mode ready (live=%d audio=%d eyes=%d). Short press BOOT = talk / stop, hold 1.5-5 s = default backend, hold 5 s = boot menu.",
+             (int)GEMINI_LIVE_ENABLED, (int)g_audio_ok, (int)GeminiEyes::IsShown());
     while (true) {
         if (Pressed()) {
             const int64_t t = NowMs();
             while (Pressed()) SleepMs(20);
             const int64_t d = NowMs() - t;
-            if (d >= 40 && d < GEMINI_TOGGLE_HOLD_MS) Converse(codec);   // longer holds are handled by the watcher
+            if (d >= 40 && d < GEMINI_TOGGLE_HOLD_MS) Conversation(codec);   // longer holds are handled by the watcher
         }
         SleepMs(20);
     }
