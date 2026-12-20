@@ -16,7 +16,7 @@ jobs:
       MAX_BIN_BYTES: "8000000"
       # TFT driver. Your working firmware's init (no colour inversion, SDI/LED pin labels) points to an ILI9341-class panel.
       # If the screen is wrong, try CONFIG_LCD_ST7789_240X320 (the build log lists every valid name).
-      LCD_KCONFIG: "CONFIG_LCD_ILI9341_240X320"
+      LCD_KCONFIG: "CONFIG_LCD_ST7789_240X320"
       # Optional TFT tweaks, e.g. "DISPLAY_MIRROR_X=true;DISPLAY_SWAP_XY=false"
       GEMINI_DISPLAY_DEFINES: ""
     steps:
