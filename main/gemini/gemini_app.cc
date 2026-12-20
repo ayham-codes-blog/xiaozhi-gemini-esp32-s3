@@ -13,6 +13,7 @@
 #include <sys/time.h>
 
 #include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
@@ -128,6 +129,50 @@ bool EnsureTime() {
     return false;
 }
 
+// Breadcrumb that survives a crash/reboot (RTC memory) so the next boot can say where it died.
+RTC_NOINIT_ATTR uint32_t g_stage_magic;
+RTC_NOINIT_ATTR char g_stage[16];
+
+void SetStage(const char* s) {
+    strncpy(g_stage, s, sizeof(g_stage) - 1);
+    g_stage[sizeof(g_stage) - 1] = 0;
+    g_stage_magic = 0xC0DE5A5A;
+}
+
+std::string DescribeLastReset() {
+    const char* why = nullptr;
+    switch (esp_reset_reason()) {
+        case ESP_RST_PANIC:    why = "crash (panic)"; break;
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:      why = "watchdog"; break;
+        case ESP_RST_BROWNOUT: why = "BROWNOUT (5V dipped)"; break;
+        default: break;
+    }
+    if (!why) return "";
+    std::string m = std::string("Last reset: ") + why;
+    if (g_stage_magic == 0xC0DE5A5A) m += std::string(" during ") + g_stage;
+    return m;
+}
+
+// Printable ASCII only, limited length: error text shown on the LCD can never be long or odd.
+std::string Brief(const std::string& in, size_t max) {
+    std::string o;
+    for (unsigned char c : in) {
+        if (o.size() >= max) break;
+        o += (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    return o;
+}
+
+// UTF-8 safe clip for reply text shown on the LCD.
+std::string Clip(const std::string& in, size_t max) {
+    if (in.size() <= max) return in;
+    size_t cut = max;
+    while (cut > 0 && (static_cast<uint8_t>(in[cut]) & 0xC0) == 0x80) cut--;
+    return in.substr(0, cut) + "...";
+}
+
 bool HasIp() {
     esp_netif_t* n = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (!n) return false;
@@ -209,50 +254,69 @@ size_t Record(AudioCodec* codec, int16_t* out16, size_t cap16) {
 void Converse(AudioCodec* codec) {
     const size_t cap16 = (size_t)16000 * GEMINI_MAX_RECORD_MS / 1000 + 1600;
     PsramPcm rec = AllocPcm(cap16);
-    if (!rec) { Status("Out of memory"); return; }
+    if (!rec) { Status("Out of memory"); Show("system", "Out of memory"); return; }
 
+    SetStage("listen");
     Status("Listening...");
     Show("system", "Speak now...");
     Beep(codec, 1000, 100);          // 1 beep = speak now
     SleepMs(150);
     size_t n16 = Record(codec, rec.get(), cap16);
-    if (n16 < 4800) { Status("No speech"); Show("system", "No speech heard"); Beep(codec, 500, 150); SleepMs(500); Status("Gemini ready"); return; }
-
-    Status("Thinking...");
-    auto r = GeminiClient::Chat(rec.get(), n16);
-    rec.reset();
-    if (!r.ok) {
-        ESP_LOGE(TAG, "chat failed: %s", r.error.c_str());
-        Status("Chat error");
-        Show("system", "/chat failed: " + r.error);
-        Beep(codec, 300, 400);           // long low beep = error
-        SleepMs(1500);
+    if (n16 < 4800) {
+        SetStage("idle");
+        Status("No speech");
+        Show("system", "No speech heard");
+        Beep(codec, 500, 150);
+        SleepMs(500);
         Status("Gemini ready");
         return;
     }
-    ESP_LOGW(TAG, "reply: %s", r.text.c_str());
-    Show("assistant", r.text);
 
-    Status("Speaking...");
+    SetStage("voice");
+    Status("Thinking...");
     const int out_rate = codec->output_sample_rate();
-    codec->EnableOutput(true);
     std::vector<int16_t> out;
-    std::string err;
-    bool ok = GeminiClient::Speak(r.text, [&](const int16_t* pcm, size_t n) {
-        out.resize(out_rate == 16000 ? n : (size_t)((uint64_t)n * out_rate / 16000) + 2);
-        size_t m = Resample(pcm, n, 16000, out.data(), out.size(), out_rate);
+    bool playing = false;
+
+    auto on_text = [&](const std::string& text) {
+        ESP_LOGW(TAG, "reply: %s", text.c_str());
+        Show("assistant", Clip(text, 400));
+        Status("Speaking...");
+    };
+    // PCM arrives in ~2 KB chunks and goes straight to the codec: no large audio buffer anywhere.
+    auto sink = [&](const int16_t* pcm, size_t n, int rate) {
+        if (!playing) {
+            codec->EnableOutput(true);
+            playing = true;
+            SetStage("play");
+        }
+        out.resize((size_t)((uint64_t)n * out_rate / rate) + 2);
+        size_t m = Resample(pcm, n, rate, out.data(), out.size(), out_rate);
         out.resize(m);
         codec->OutputData(out);
         return true;
-    }, &err);
-    SleepMs(200);
-    codec->EnableOutput(false);
-    if (!ok) {
-        ESP_LOGE(TAG, "tts failed: %s", err.c_str());
-        Status("TTS error");
-        Show("system", "/tts failed: " + err);
-        Beep(codec, 300, 400);
+    };
+
+    auto r = GeminiClient::Voice(rec.get(), n16, on_text, sink);
+    rec.reset();
+    if (playing) {
+        SleepMs(200);
+        codec->EnableOutput(false);
+    }
+    SetStage("idle");
+
+    if (!r.ok) {
+        ESP_LOGE(TAG, "voice failed: %s", r.error.c_str());
+        Status("Voice error");
+        Show("system", "Voice: " + Brief(r.error, 110));
+        Beep(codec, 300, 400);       // long low beep = error
         SleepMs(1500);
+    } else if (!r.tts_error.empty()) {
+        ESP_LOGE(TAG, "no audio: %s", r.tts_error.c_str());
+        Status("No audio");
+        Show("assistant", Clip(r.reply_text, 300) + "\n[no audio: " + Brief(r.tts_error, 90) + "]");
+        Beep(codec, 400, 250);
+        SleepMs(1000);
     }
     Status("Gemini ready");
 }
@@ -346,6 +410,12 @@ void GeminiApp::Run() {
 
     // Application::Initialize() normally builds the on-screen layout; without it the LCD stays blank/white.
     if (auto* d = board.GetDisplay()) d->SetupUI();
+    const std::string last_reset = DescribeLastReset();
+    if (!last_reset.empty()) {
+        ESP_LOGW(TAG, "%s", last_reset.c_str());
+        Show("system", last_reset);
+    }
+    SetStage("boot");
     codec->Start();
     Status("Connecting Wi-Fi");
     board.StartNetwork();
@@ -365,7 +435,12 @@ void GeminiApp::Run() {
     ESP_LOGW(TAG, "clock: %04d-%02d-%02d (%s)", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, ntp_ok ? "NTP" : "build-time fallback");
 
     Status("Gemini ready");
-    Show("system", ntp_ok ? "Tap BOOT, then speak" : "Tap BOOT, then speak (clock: fallback)");
+    {
+        std::string ready = ntp_ok ? "Tap BOOT, then speak" : "Tap BOOT, then speak (clock: fallback)";
+        if (!last_reset.empty()) ready = last_reset + "\n" + ready;
+        Show("system", ready);
+    }
+    SetStage("idle");
     Beep(codec, 880, 120);               // rising 2 beeps = Gemini mode is up
     Beep(codec, 1320, 120);
     ESP_LOGW(TAG, "Gemini mode ready. Short press BOOT = talk, hold 1.5-5 s = default backend, hold 5 s = boot menu.");
