@@ -46,7 +46,7 @@ else:
 # ---- 1b) component requirements for our sources (IDF 6.x no longer links every component into "main") ----
 NEEDED = [
     "esp_http_client", "esp-tls", "mbedtls", "app_update",
-    "json",                                # cJSON (worker replies, Live tool calls)
+    "cjson",                                # cJSON (worker replies, Live tool calls)
     "espressif__esp_websocket_client",     # Live API WebSocket (added to the manifest below)
     "espressif__esp_audio_codec",          # MP3/AAC radio decoding (already in the upstream manifest)
 ]
