@@ -18,7 +18,7 @@ if "gemini/gemini_client.cc" not in s:
     print("patched main/CMakeLists.txt")
 
 # ---- 1b) component requirements for our sources (IDF 6.x no longer links every component into "main") ----
-NEEDED = ["esp_http_client", "esp-tls", "mbedtls"]
+NEEDED = ["esp_http_client", "esp-tls", "mbedtls", "app_update"]
 
 def add_priv_requires(cmake_text, needed):
     m = re.search(r"idf_component_register\s*\(", cmake_text)
