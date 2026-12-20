@@ -17,6 +17,45 @@ if "gemini/gemini_client.cc" not in s:
     cm.write_text(s)
     print("patched main/CMakeLists.txt")
 
+# ---- 1b) component requirements for our sources (IDF 6.x no longer links every component into "main") ----
+NEEDED = ["esp_http_client", "esp-tls", "mbedtls"]
+
+def add_priv_requires(cmake_text, needed):
+    m = re.search(r"idf_component_register\s*\(", cmake_text)
+    if not m:
+        sys.exit("ERROR: idf_component_register( not found in main/CMakeLists.txt - send me that file")
+    start = m.end()
+    depth, i, in_str = 1, start, False
+    while i < len(cmake_text) and depth:
+        c = cmake_text[i]
+        if c == '"':
+            in_str = not in_str
+        elif not in_str:
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+        i += 1
+    if depth:
+        sys.exit("ERROR: unbalanced parentheses in idf_component_register(...)")
+    end = i - 1                       # index of the closing ")"
+    call = cmake_text[start:end]
+    tokens = set(re.findall(r"[A-Za-z0-9_\-@/.]+", call))
+    todo = [n for n in needed if n not in tokens]
+    if not todo:
+        print("PRIV_REQUIRES already complete")
+        return cmake_text
+    pr = re.search(r"\bPRIV_REQUIRES\b", call)
+    if pr:
+        ins = start + pr.end()
+        new = cmake_text[:ins] + " " + " ".join(todo) + cmake_text[ins:]
+    else:
+        new = cmake_text[:end] + "\n                       PRIV_REQUIRES " + " ".join(todo) + cmake_text[end:]
+    print("PRIV_REQUIRES += " + " ".join(todo))
+    return new
+
+cm.write_text(add_priv_requires(cm.read_text(), NEEDED))
+
 # ---------------------------------------------------------------- 2) version pin (stops OTA overwriting your other apps)
 top = root / "CMakeLists.txt"
 t = top.read_text()
