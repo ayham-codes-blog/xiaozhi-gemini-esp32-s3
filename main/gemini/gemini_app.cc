@@ -7,6 +7,7 @@
 #include "gemini_radio.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,7 @@
 
 #include <driver/gpio.h>
 #include <esp_attr.h>
+#include <esp_event.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
@@ -27,6 +29,7 @@
 #include <esp_partition.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <nvs.h>
@@ -47,6 +50,11 @@
 #else
 #include "display/display.h"
 #endif
+#if __has_include("backlight.h")
+#include "backlight.h"
+#elif __has_include("display/backlight.h")
+#include "display/backlight.h"
+#endif
 
 static const char* TAG = "GeminiApp";
 
@@ -55,6 +63,9 @@ static const char* TAG = "GeminiApp";
 #endif
 #ifndef GEMINI_MENU_HOLD_MS
 #define GEMINI_MENU_HOLD_MS 5000            // hold BOOT this long to go back to the boot menu
+#endif
+#ifndef GEMINI_WIFI_LOST_MS
+#define GEMINI_WIFI_LOST_MS 30000           // no IP address for this long while idle = fatal Wi-Fi drop
 #endif
 
 namespace {
@@ -202,6 +213,28 @@ bool HasIp() {
     return esp_netif_get_ip_info(n, &ip) == ESP_OK && ip.ip.addr != 0;
 }
 
+// ---- Wi-Fi transmit power cap (fewer current spikes on a weak 5 V rail -> no brownout / white screen) ----
+void WifiPowerHandler(void*, esp_event_base_t, int32_t id, void*) {
+    if (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_CONNECTED) {
+        esp_wifi_set_max_tx_power(GEMINI_WIFI_TX_POWER_QDBM);
+    }
+}
+
+// Call BEFORE the network starts, so the cap is applied the moment the radio comes up.
+void InstallWifiPowerCap() {
+    esp_event_loop_create_default();   // returns an error if it already exists: harmless
+    esp_err_t e = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiPowerHandler, nullptr);
+    if (e != ESP_OK) ESP_LOGW(TAG, "wifi power-cap handler not installed (0x%x)", (unsigned)e);
+}
+
+void ApplyWifiPowerCap() {
+    esp_wifi_set_max_tx_power(GEMINI_WIFI_TX_POWER_QDBM);
+    int8_t p = 0;
+    if (esp_wifi_get_max_tx_power(&p) == ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi max TX power = %.2f dBm", (double)p * 0.25);
+    }
+}
+
 struct PsramDeleter {
     void operator()(int16_t* p) const { heap_caps_free(p); }
 };
@@ -299,6 +332,77 @@ void EyesIdle() {
     GeminiEyes::SetEmotion(EyeEmotion::kNeutral);
 }
 
+// ---- BOOT shortcuts guide: shown ~6 s at start-up and whenever the user says "show help" ----
+// Runs in its own small task so a Live conversation is never stalled by it.
+std::atomic<bool> g_help_busy{false};
+std::string g_help_first;   // optional extra first line (e.g. the last-reset notice); written before the task starts
+
+const char* const kHelpLines[] = {
+    "BOOT tap: talk / stop",
+    "Hold 1.5-5 s: switch XiaoZhi",
+    "Hold 5 s: back to boot menu",
+    "Say: show help",
+};
+
+void HelpTask(void*) {
+    const int n = (int)(sizeof(kHelpLines) / sizeof(kHelpLines[0]));
+    const int per = std::max(800, GEMINI_HELP_MS / n);
+    if (!g_help_first.empty()) {
+        Caption(g_help_first, 3000);
+        SleepMs(3000);
+    }
+    for (int i = 0; i < n; i++) {
+        Caption(kHelpLines[i], per);
+        SleepMs(per);
+    }
+    g_help_busy.store(false);
+    vTaskDelete(nullptr);
+}
+
+void ShowHelp(const std::string& first = "") {
+    if (g_help_busy.exchange(true)) return;
+    g_help_first = first;
+    if (xTaskCreate(HelpTask, "gemini_help", 4096, nullptr, 2, nullptr) != pdPASS) g_help_busy.store(false);
+}
+
+// ---- never restart while BOOT is held: GPIO0 low during reset can drop the chip into ROM download mode ----
+void RestartWhenReleased() {
+    for (int i = 0; i < 150 && Pressed(); i++) SleepMs(20);   // wait up to 3 s for release
+    SleepMs(100);
+    esp_restart();
+}
+
+// ---- one-shot recovery from a fatal Wi-Fi / TLS drop ----
+// One clean esp_restart() back into the saved mode (the NVS backend key is untouched, so Gemini mode comes back).
+// The RTC counter makes it strictly one-shot: if the restart did not cure it, we stay put and show the error
+// instead of rebooting forever. It is cleared after a successful Live session or 2 minutes of stable Wi-Fi.
+constexpr uint32_t kFatalMagic = 0xFA7A11ED;
+RTC_NOINIT_ATTR uint32_t g_fatal_magic;
+RTC_NOINIT_ATTR uint32_t g_fatal_tries;
+
+bool FatalAlreadyTried() { return g_fatal_magic == kFatalMagic && g_fatal_tries >= 1; }
+
+void ClearFatal() {
+    g_fatal_magic = kFatalMagic;
+    g_fatal_tries = 0;
+}
+
+// Returns only if it did NOT restart (already tried once).
+bool RecoverRestart(const char* why) {
+    if (FatalAlreadyTried()) {
+        ESP_LOGE(TAG, "%s: a recovery restart was already tried; staying up", why);
+        Caption(std::string(why) + " - tap BOOT to retry", 6000);
+        return false;
+    }
+    g_fatal_magic = kFatalMagic;
+    g_fatal_tries = 1;
+    ESP_LOGE(TAG, "%s: restarting once into the saved mode", why);
+    Caption(std::string(why) + " - restarting", 2000);
+    SleepMs(600);
+    RestartWhenReleased();   // does not return
+    return true;
+}
+
 // ---- old record-then-reply turn through the Worker's /voice route (fallback) ----
 void VoiceTurn(AudioCodec* codec) {
     const size_t cap16 = (size_t)16000 * GEMINI_MAX_RECORD_MS / 1000 + 1600;
@@ -370,16 +474,36 @@ void VoiceTurn(AudioCodec* codec) {
 }
 
 // ---- internet radio until the user taps BOOT ----
-void PlayRadio(AudioCodec* codec, const std::string& name, const std::string& url) {
+// The Worker returns several stream URLs for one request; if a stream is dead (or dies for good) the next one is tried.
+void PlayRadio(AudioCodec* codec, const std::vector<GeminiLive::RadioCandidate>& cands) {
     SetStage("radio");
     GeminiEyes::SetMode(EyeMode::kRadio);
     Tap tap;
-    auto rr = GeminiRadio::Play(url, name, [&] { return tap.Poll(); }, [](const std::string& s) { Caption(s); });
+
+    std::string last_error = "no stream";
+    bool stopped_by_user = false;
+    bool retried_long_run = false;
+    size_t i = 0;
+    while (i < cands.size()) {
+        const GeminiLive::RadioCandidate& c = cands[i];
+        Caption(i == 0 ? "Tuning: " + c.name : "Trying another station...");
+        const int64_t t0 = NowMs();
+        auto rr = GeminiRadio::Play(c.url, c.name, [&] { return tap.Poll(); }, [](const std::string& s) { Caption(s); });
+        if (rr.ok) { stopped_by_user = true; break; }
+        last_error = rr.error;
+        ESP_LOGW(TAG, "radio candidate %u failed: %s", (unsigned)i, rr.error.c_str());
+        // A stream that played for a while and then dropped was a good one: give it one fresh start first.
+        if (NowMs() - t0 > 30000 && !retried_long_run) {
+            retried_long_run = true;
+            continue;
+        }
+        i++;
+    }
     SetStage("idle");
-    if (!rr.ok) {
-        ESP_LOGE(TAG, "radio failed: %s", rr.error.c_str());
+    if (!stopped_by_user) {
+        ESP_LOGE(TAG, "radio failed: %s", last_error.c_str());
         GeminiEyes::SetMode(EyeMode::kError);
-        Caption(rr.error, 5000);
+        Caption(last_error, 5000);
         Beep(codec, 300, 400);
         SleepMs(1500);
     }
@@ -393,8 +517,8 @@ void Conversation(AudioCodec* codec) {
         return;
     }
 
+    // No beep here on purpose: the speaker amp stays off while Wi-Fi / TLS connect (current spike = white screen).
     SetStage("live");
-    Beep(codec, 1000, 100);          // 1 beep = connecting / speak soon
     Tap tap;
 
     GeminiLive::Events ev;
@@ -408,17 +532,24 @@ void Conversation(AudioCodec* codec) {
     };
     ev.on_emotion = [](const std::string& e) { GeminiEyes::SetEmotion(e.c_str()); };
     ev.on_status = [](const std::string& t) { Caption(t); };
+    ev.on_help = []() { ShowHelp(); };
 
     GeminiLive::Result r = GeminiLive::RunSession(codec, ev, [&] { return tap.Poll(); });
     SetStage("idle");
     Caption("");
+    if (r.opened) ClearFatal();      // the network works: re-arm the one-shot recovery
 
     if (r.radio) {
-        PlayRadio(codec, r.radio_name, r.radio_url);
+        std::vector<GeminiLive::RadioCandidate> cands = r.radio_candidates;
+        if (cands.empty() && !r.radio_url.empty()) cands.push_back({r.radio_name, r.radio_url});
+        PlayRadio(codec, cands);
         return;
     }
     if (!r.opened) {
         ESP_LOGE(TAG, "live failed before opening: %s", r.error.c_str());
+        const bool net_fatal = !HasIp() || r.error.find("TLS") != std::string::npos ||
+                               r.error.find("no response") != std::string::npos;
+        if (net_fatal) RecoverRestart(HasIp() ? "TLS/network error" : "Wi-Fi lost");   // returns only if already tried
         if (GEMINI_LIVE_FALLBACK_TO_VOICE) {
             Caption("Live failed: " + r.error, 3000);
             SleepMs(1200);
@@ -442,13 +573,6 @@ void Conversation(AudioCodec* codec) {
         Beep(codec, 600, 80);             // soft low beep = conversation ended
     }
     EyesIdle();
-}
-
-// Never restart while BOOT is held: GPIO0 low during reset can drop the chip into ROM download mode.
-void RestartWhenReleased() {
-    for (int i = 0; i < 150 && Pressed(); i++) SleepMs(20);   // wait up to 3 s for release
-    SleepMs(100);
-    esp_restart();
 }
 
 // Same mechanism your USB-Hub firmware uses to return to the menu.
@@ -534,6 +658,7 @@ void GeminiApp::Run() {
     // Application::Initialize() normally builds the on-screen layout; without it the LCD stays blank/white.
     // (Done before anything else touches the display; the eyes are only added later, on top of this UI.)
     if (auto* d = board.GetDisplay()) d->SetupUI();
+    if (auto* bl = board.GetBacklight()) bl->SetBrightness(GEMINI_BACKLIGHT_PERCENT);   // not saved to settings
     const std::string last_reset = DescribeLastReset();
     if (!last_reset.empty()) {
         ESP_LOGW(TAG, "%s", last_reset.c_str());
@@ -541,10 +666,13 @@ void GeminiApp::Run() {
     }
     SetStage("boot");
     codec->Start();
-    g_audio_ok = GeminiAudio::Init(codec);          // after Start(): applies the ~75% volume, starts the playback task
+    codec->EnableOutput(false);                     // speaker amp stays off while Wi-Fi / TLS come up
+    codec->EnableInput(false);
+    g_audio_ok = GeminiAudio::Init(codec);          // after Start(): applies the volume, starts the playback task
     if (!g_audio_ok) ESP_LOGE(TAG, "GeminiAudio init failed (PSRAM?): Live and radio are disabled, /voice still works");
 
     Status("Connecting Wi-Fi");
+    InstallWifiPowerCap();                          // 13 dBm cap is applied as soon as the Wi-Fi radio starts
     board.StartNetwork();
     for (int waited = 0; !HasIp() && waited < 60000; waited += 250) SleepMs(250);
     if (!HasIp()) {
@@ -553,6 +681,7 @@ void GeminiApp::Run() {
         SetGeminiSelected(false);
         esp_restart();
     }
+    ApplyWifiPowerCap();
 
     Status("Syncing time");
     const bool ntp_ok = EnsureTime();
@@ -567,11 +696,11 @@ void GeminiApp::Run() {
         else ESP_LOGW(TAG, "eyes unavailable; using the normal UI");
     }
     {
-        std::string ready = ntp_ok ? "Tap BOOT, then speak" : "Tap BOOT, then speak (clock: fallback)";
-        if (!last_reset.empty()) ready = last_reset + "\n" + ready;
-        if (GeminiEyes::IsShown()) {
-            Caption(last_reset.empty() ? ready : last_reset, 8000);
-        } else {
+        // Start-up shortcuts guide (about 6 s). Without the eyes it goes to the status bar, plus a one-time chat line.
+        ShowHelp(last_reset);
+        if (!GeminiEyes::IsShown()) {
+            std::string ready = ntp_ok ? "Tap BOOT, then speak" : "Tap BOOT, then speak (clock: fallback)";
+            if (!last_reset.empty()) ready = last_reset + "\n" + ready;
             Detail("system", ready);
         }
     }
@@ -580,12 +709,36 @@ void GeminiApp::Run() {
     Beep(codec, 1320, 120);
     ESP_LOGW(TAG, "Gemini mode ready (live=%d audio=%d eyes=%d). Short press BOOT = talk / stop, hold 1.5-5 s = default backend, hold 5 s = boot menu.",
              (int)GEMINI_LIVE_ENABLED, (int)g_audio_ok, (int)GeminiEyes::IsShown());
+
+    int64_t last_check = 0, no_ip_since = -1, ip_since = NowMs();
+    bool fatal_cleared = false;
     while (true) {
         if (Pressed()) {
             const int64_t t = NowMs();
             while (Pressed()) SleepMs(20);
             const int64_t d = NowMs() - t;
             if (d >= 40 && d < GEMINI_TOGGLE_HOLD_MS) Conversation(codec);   // longer holds are handled by the watcher
+        }
+
+        // Wi-Fi watchdog (once a second): a long outage while idle = one clean restart into the saved mode.
+        const int64_t tnow = NowMs();
+        if (tnow - last_check >= 1000) {
+            last_check = tnow;
+            if (HasIp()) {
+                no_ip_since = -1;
+                if (ip_since < 0) ip_since = tnow;
+                if (!fatal_cleared && tnow - ip_since > 120000) {
+                    ClearFatal();                // two stable minutes: re-arm the one-shot recovery
+                    fatal_cleared = true;
+                }
+            } else {
+                ip_since = -1;
+                if (no_ip_since < 0) no_ip_since = tnow;
+                if (tnow - no_ip_since > GEMINI_WIFI_LOST_MS) {
+                    RecoverRestart("Wi-Fi lost");     // returns only if a restart was already tried
+                    no_ip_since = tnow;
+                }
+            }
         }
         SleepMs(20);
     }

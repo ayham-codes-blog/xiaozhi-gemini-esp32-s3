@@ -95,12 +95,12 @@ std::string ErrorFromBody(const std::string& body, int status) {
 
 // POST JSON to <worker><path>. Returns true if the request completed (status/resp valid).
 bool HttpPostJson(const char* path, const std::string& body, size_t resp_cap, int* status, std::string* resp,
-                  std::string* err) {
+                  std::string* err, int timeout_ms = GEMINI_TOKEN_TIMEOUT_MS) {
     const std::string url = std::string(GEMINI_WORKER_URL) + path;
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str();
     cfg.method = HTTP_METHOD_POST;
-    cfg.timeout_ms = GEMINI_TOKEN_TIMEOUT_MS;
+    cfg.timeout_ms = timeout_ms;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.buffer_size = 4096;
     cfg.buffer_size_tx = 1024;
@@ -129,13 +129,8 @@ bool HttpPostJson(const char* path, const std::string& body, size_t resp_cap, in
     return true;
 }
 
-struct Station {
-    std::string id, name, url;
-};
-
 struct TokenInfo {
-    std::string token, ws_url, setup_json;
-    std::vector<Station> stations;
+    std::string token, ws_url, setup_json, voice, language;
 };
 
 std::string PercentEncode(const std::string& in) {
@@ -154,8 +149,17 @@ std::string PercentEncode(const std::string& in) {
     return o;
 }
 
-bool FetchToken(TokenInfo* out, std::string* err) {
-    const std::string req = std::string("{\"voice\":\"") + GEMINI_VOICE + "\"}";
+// voice_now / language_now: values the Worker just gave us (set_voice / set_language). They beat the Worker's KV
+// for this one token, so a reconnect right after a switch can never pick up a stale value.
+bool FetchToken(TokenInfo* out, const std::string& voice_now, const std::string& lang_now, std::string* err) {
+    cJSON* rq = cJSON_CreateObject();
+    if (!voice_now.empty()) cJSON_AddStringToObject(rq, "voice_now", voice_now.c_str());
+    if (!lang_now.empty()) cJSON_AddStringToObject(rq, "language_now", lang_now.c_str());
+    char* rs = cJSON_PrintUnformatted(rq);
+    cJSON_Delete(rq);
+    const std::string req = rs ? rs : "{}";
+    if (rs) cJSON_free(rs);
+
     int status = 0;
     std::string resp;
     if (!HttpPostJson(GEMINI_TOKEN_PATH, req, GEMINI_TOKEN_RESP_MAX, &status, &resp, err)) return false;
@@ -178,17 +182,10 @@ bool FetchToken(TokenInfo* out, std::string* err) {
             cJSON_free(s);
             ok = true;
         }
-        cJSON* st = cJSON_GetObjectItem(j, "stations");
-        cJSON* it = nullptr;
-        cJSON_ArrayForEach(it, st) {
-            cJSON* id = cJSON_GetObjectItem(it, "id");
-            cJSON* nm = cJSON_GetObjectItem(it, "name");
-            cJSON* ur = cJSON_GetObjectItem(it, "url");
-            if (cJSON_IsString(id) && cJSON_IsString(ur) && id->valuestring && ur->valuestring) {
-                out->stations.push_back({id->valuestring, cJSON_IsString(nm) && nm->valuestring ? nm->valuestring : id->valuestring,
-                                         ur->valuestring});
-            }
-        }
+        cJSON* v = cJSON_GetObjectItem(j, "voice");
+        cJSON* l = cJSON_GetObjectItem(j, "language");
+        if (cJSON_IsString(v) && v->valuestring) out->voice = v->valuestring;
+        if (cJSON_IsString(l) && l->valuestring) out->language = l->valuestring;
     }
     cJSON_Delete(j);
     if (!ok) *err = "token: incomplete reply";
@@ -222,9 +219,75 @@ std::string MemoryCall(const char* action, const std::string& text) {
     return msg;
 }
 
+// ------------------------------------------------------------------ Worker /tool (web_search, play_radio, set_language, set_voice)
+struct ToolReply {
+    bool http_ok = false;
+    bool ok = false;
+    bool reconnect = false;             // set_voice: close and reopen the WebSocket now
+    std::string text;                   // always something the model can say / use
+    std::string voice, language;
+    std::string announce, announce_prompt;
+    std::vector<GeminiLive::RadioCandidate> cands;
+};
+
+ToolReply ToolCall(const std::string& name, const std::string& args_json) {
+    ToolReply out;
+    out.text = "That isn't available right now.";
+
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "name", name.c_str());
+    cJSON* args = args_json.empty() ? nullptr : cJSON_Parse(args_json.c_str());
+    if (!args) args = cJSON_CreateObject();
+    cJSON_AddItemToObject(root, "args", args);
+    char* s = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!s) return out;
+    const std::string body = s;
+    cJSON_free(s);
+
+    int status = 0;
+    std::string resp, err;
+    if (!HttpPostJson(GEMINI_TOOL_PATH, body, GEMINI_TOOL_RESP_MAX, &status, &resp, &err, GEMINI_TOOL_TIMEOUT_MS) ||
+        status != 200) {
+        ESP_LOGW(TAG, "tool %s failed: %s (HTTP %d)", name.c_str(), err.c_str(), status);
+        return out;
+    }
+    out.http_ok = true;
+    cJSON* j = cJSON_Parse(resp.c_str());
+    if (!j) return out;
+
+    auto str = [&](const char* k) -> std::string {
+        cJSON* v = cJSON_GetObjectItem(j, k);
+        return (cJSON_IsString(v) && v->valuestring) ? std::string(v->valuestring) : std::string();
+    };
+    out.ok = cJSON_IsTrue(cJSON_GetObjectItem(j, "ok"));
+    out.reconnect = cJSON_IsTrue(cJSON_GetObjectItem(j, "reconnect"));
+    const std::string t = str("text");
+    if (!t.empty()) out.text = t;
+    out.voice = str("voice");
+    out.language = str("language");
+    out.announce = str("announce");
+    out.announce_prompt = str("announce_prompt");
+
+    cJSON* arr = cJSON_GetObjectItem(j, "candidates");
+    cJSON* it = nullptr;
+    cJSON_ArrayForEach(it, arr) {
+        if ((int)out.cands.size() >= GEMINI_RADIO_MAX_CANDIDATES) break;
+        cJSON* nm = cJSON_GetObjectItem(it, "name");
+        cJSON* ur = cJSON_GetObjectItem(it, "url");
+        if (!cJSON_IsString(ur) || !ur->valuestring || strncmp(ur->valuestring, "http", 4) != 0) continue;
+        GeminiLive::RadioCandidate c;
+        c.url = ur->valuestring;
+        c.name = (cJSON_IsString(nm) && nm->valuestring && nm->valuestring[0]) ? nm->valuestring : "Radio";
+        out.cands.push_back(std::move(c));
+    }
+    cJSON_Delete(j);
+    return out;
+}
+
 // ------------------------------------------------------------------ WebSocket session state
 struct Tool {
-    std::string id, name, arg;
+    std::string id, name, arg, args_json;
 };
 
 struct Sess {
@@ -314,6 +377,11 @@ void ParseTools(Sess* s, const char* msg, size_t len) {
         t.id = cJSON_IsString(id) && id->valuestring ? id->valuestring : "";
         t.name = nm->valuestring;
         if (cJSON_IsObject(args)) {
+            char* aj = cJSON_PrintUnformatted(args);
+            if (aj) {
+                t.args_json = aj;
+                cJSON_free(aj);
+            }
             for (cJSON* a = args->child; a; a = a->next) {
                 if (cJSON_IsString(a) && a->valuestring) {
                     t.arg = a->valuestring;
@@ -428,6 +496,19 @@ std::string BuildToolResponse(const Tool& t, const std::string& result) {
     return out;
 }
 
+// A text turn from the client (used for the "new voice" greeting after set_voice).
+bool SendText(Sess* s, const std::string& text) {
+    cJSON* root = cJSON_CreateObject();
+    cJSON* ri = cJSON_AddObjectToObject(root, "realtimeInput");
+    cJSON_AddStringToObject(ri, "text", text.c_str());
+    char* p = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!p) return false;
+    const std::string msg = p;
+    cJSON_free(p);
+    return esp_websocket_client_send_text(s->ws, msg.c_str(), (int)msg.size(), pdMS_TO_TICKS(3000)) >= 0;
+}
+
 size_t Resample(const int16_t* in, size_t n, int in_rate, int16_t* out, size_t cap, int out_rate) {
     if (n == 0 || cap == 0) return 0;
     if (in_rate == out_rate) {
@@ -452,6 +533,79 @@ size_t Resample(const int16_t* in, size_t n, int in_rate, int16_t* out, size_t c
 const char kMicPrefix[] = "{\"realtimeInput\":{\"audio\":{\"data\":\"";
 const char kMicSuffix[] = "\",\"mimeType\":\"audio/pcm;rate=16000\"}}}";
 
+// ------------------------------------------------------------------ one WebSocket link (token + socket + setup)
+struct Link {
+    TokenInfo tok;
+    std::unique_ptr<Sess> sess;
+};
+
+void CloseLink(Link& L) {
+    if (L.sess && L.sess->ws) {
+        esp_websocket_client_close(L.sess->ws, pdMS_TO_TICKS(1000));
+        esp_websocket_client_destroy(L.sess->ws);
+        L.sess->ws = nullptr;
+    }
+}
+
+// Fetches a fresh token, opens the WebSocket and completes the setup handshake. On failure the link is closed.
+bool OpenLink(Link& L, const std::string& voice_now, const std::string& lang_now, std::string* err) {
+    L.tok = TokenInfo();
+    if (!FetchToken(&L.tok, voice_now, lang_now, err)) {
+        *err = Ascii(*err, 110);
+        return false;
+    }
+    ESP_LOGW(TAG, "token ok: voice=%s language=%s", L.tok.voice.c_str(), L.tok.language.c_str());
+
+    L.sess = std::make_unique<Sess>();
+    Sess* s = L.sess.get();
+    s->msg = PsramAlloc(kMsgCap + 1);
+    s->pcm = PsramAlloc(kPcmCap);
+    if (!s->msg || !s->pcm) { *err = "out of memory (ws buffers)"; return false; }
+
+    const std::string url = L.tok.ws_url + "?access_token=" + PercentEncode(L.tok.token);
+    esp_websocket_client_config_t cfg = {};
+    cfg.uri = url.c_str();
+    cfg.buffer_size = GEMINI_WS_BUFFER_SIZE;
+    cfg.task_stack = std::max(GEMINI_WS_TASK_STACK, 10240);   // the TLS handshake runs in this task
+    cfg.task_prio = 5;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.network_timeout_ms = GEMINI_WS_CONNECT_TIMEOUT_MS;
+    cfg.disable_auto_reconnect = true;
+    cfg.ping_interval_sec = 10;
+
+    s->ws = esp_websocket_client_init(&cfg);
+    if (!s->ws) { *err = "ws init failed"; return false; }
+    esp_websocket_register_events(s->ws, WEBSOCKET_EVENT_ANY, WsEvent, s);
+
+    if (esp_websocket_client_start(s->ws) != ESP_OK) {
+        *err = "ws start failed";
+        CloseLink(L);
+        return false;
+    }
+    for (int w = 0; w < GEMINI_WS_CONNECT_TIMEOUT_MS / 20 + 50 && !s->connected && !s->closed; w++) DelayMs(20);
+    if (!s->connected) {
+        const std::string e = s->GetError();
+        *err = e.empty() ? "WS connect timeout" : e;
+        CloseLink(L);
+        return false;
+    }
+
+    if (esp_websocket_client_send_text(s->ws, L.tok.setup_json.c_str(), (int)L.tok.setup_json.size(),
+                                       pdMS_TO_TICKS(5000)) < 0) {
+        *err = "setup send failed";
+        CloseLink(L);
+        return false;
+    }
+    for (int w = 0; w < 8000 / 20 && !s->setup_done && !s->closed; w++) DelayMs(20);
+    if (!s->setup_done) {
+        const std::string e = s->GetError();
+        *err = e.empty() ? "no setupComplete (bad model name?)" : e;
+        CloseLink(L);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
@@ -463,68 +617,16 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
     state(State::kConnecting);
     status("Connecting...");
 
-    // ---- 1. token + setup from the worker ----
-    TokenInfo tok;
-    if (!FetchToken(&tok, &res.error)) {
-        res.error = Ascii(res.error, 110);
-        return res;
-    }
-    if (stop_requested()) { res.ok = true; return res; }
+    // Values the Worker gave us during this session (see FetchToken): used for any reconnect.
+    std::string voice_now, lang_now;
 
-    // ---- 2. WebSocket ----
-    auto sess = std::make_unique<Sess>();
-    sess->msg = PsramAlloc(kMsgCap + 1);
-    sess->pcm = PsramAlloc(kPcmCap);
-    if (!sess->msg || !sess->pcm) { res.error = "out of memory (ws buffers)"; return res; }
-
-    const std::string url = tok.ws_url + "?access_token=" + PercentEncode(tok.token);
-    esp_websocket_client_config_t cfg = {};
-    cfg.uri = url.c_str();
-    cfg.buffer_size = GEMINI_WS_BUFFER_SIZE;
-    cfg.task_stack = std::max(GEMINI_WS_TASK_STACK, 10240);   // the TLS handshake runs in this task
-    cfg.task_prio = 5;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.network_timeout_ms = GEMINI_WS_CONNECT_TIMEOUT_MS;
-    cfg.disable_auto_reconnect = true;
-    cfg.ping_interval_sec = 10;
-
-    sess->ws = esp_websocket_client_init(&cfg);
-    if (!sess->ws) { res.error = "ws init failed"; return res; }
-    esp_websocket_register_events(sess->ws, WEBSOCKET_EVENT_ANY, WsEvent, sess.get());
-
-    auto teardown = [&]() {
-        if (sess->ws) {
-            esp_websocket_client_close(sess->ws, pdMS_TO_TICKS(1000));
-            esp_websocket_client_destroy(sess->ws);
-            sess->ws = nullptr;
-        }
-    };
-
-    if (esp_websocket_client_start(sess->ws) != ESP_OK) {
-        res.error = "ws start failed";
-        teardown();
-        return res;
-    }
-    for (int w = 0; w < GEMINI_WS_CONNECT_TIMEOUT_MS / 20 + 50 && !sess->connected && !sess->closed; w++) DelayMs(20);
-    if (!sess->connected) {
-        const std::string e = sess->GetError();
-        res.error = e.empty() ? "WS connect timeout" : e;
-        teardown();
-        return res;
-    }
-
-    // ---- 3. setup handshake ----
-    if (esp_websocket_client_send_text(sess->ws, tok.setup_json.c_str(), (int)tok.setup_json.size(),
-                                       pdMS_TO_TICKS(5000)) < 0) {
-        res.error = "setup send failed";
-        teardown();
-        return res;
-    }
-    for (int w = 0; w < 8000 / 20 && !sess->setup_done && !sess->closed; w++) DelayMs(20);
-    if (!sess->setup_done) {
-        const std::string e = sess->GetError();
-        res.error = e.empty() ? "no setupComplete (bad model name?)" : e;
-        teardown();
+    // ---- 1-3. token + WebSocket + setup handshake ----
+    Link link;
+    if (!OpenLink(link, voice_now, lang_now, &res.error)) return res;
+    Sess* sess = link.sess.get();
+    if (stop_requested()) {
+        CloseLink(link);
+        res.ok = true;
         return res;
     }
     res.opened = true;
@@ -556,6 +658,8 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
     bool speaking = false;
     bool user_stop = false;
     int fails = 0;
+    bool reconnect_pending = false;      // set_voice succeeded: reopen the WebSocket right away
+    std::string announce_text;           // greeting the new voice speaks after the reconnect
     State cur_state = State::kListening;
     auto set_state = [&](State st) {
         if (st != cur_state) {
@@ -581,22 +685,41 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
             std::string result = "ok";
             if (t.name == "set_emotion") {
                 if (ev.on_emotion) ev.on_emotion(t.arg);
+            } else if (t.name == "show_help") {
+                if (ev.on_help) ev.on_help();
+                result = "The shortcuts guide is on the screen.";
             } else if (t.name == "save_memory") {
                 result = MemoryCall("save", t.arg);
             } else if (t.name == "recall_memory") {
                 result = MemoryCall("recall", "");
+            } else if (t.name == "web_search") {
+                status("Looking it up...");
+                const ToolReply r = ToolCall("web_search", t.args_json);
+                result = r.text;
+                status("");
             } else if (t.name == "play_radio") {
-                const Station* found = nullptr;
-                for (const Station& st : tok.stations) {
-                    if (st.id == t.arg) { found = &st; break; }
-                }
-                if (found) {
+                status("Finding radio...");
+                ToolReply r = ToolCall("play_radio", t.args_json);
+                status("");
+                result = r.text;
+                if (r.ok && !r.cands.empty()) {
                     res.radio = true;
-                    res.radio_name = found->name;
-                    res.radio_url = found->url;
-                    result = "Starting " + found->name;
-                } else {
-                    result = "Unknown station";
+                    res.radio_candidates = std::move(r.cands);
+                    res.radio_name = res.radio_candidates.front().name;
+                    res.radio_url = res.radio_candidates.front().url;
+                }
+            } else if (t.name == "set_language") {
+                const ToolReply r = ToolCall("set_language", t.args_json);
+                result = r.text;
+                if (r.ok && !r.language.empty()) lang_now = r.language;
+            } else if (t.name == "set_voice") {
+                const ToolReply r = ToolCall("set_voice", t.args_json);
+                result = r.text;
+                if (r.ok && r.reconnect && !r.voice.empty()) {
+                    voice_now = r.voice;
+                    if (!r.language.empty()) lang_now = r.language;
+                    announce_text = !r.announce_prompt.empty() ? r.announce_prompt : r.announce;
+                    reconnect_pending = true;
                 }
             } else {
                 result = "Unknown tool";
@@ -606,6 +729,35 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
             last_activity = NowMs();
         }
         if (res.radio) break;
+
+        // -- voice switch: close the socket and reconnect at once; the new voice greets the user --
+        if (reconnect_pending) {
+            reconnect_pending = false;
+            ESP_LOGW(TAG, "voice switch -> %s: reconnecting", voice_now.c_str());
+            codec->EnableInput(false);
+            GeminiAudio::EndOfTurn();
+            GeminiAudio::WaitDrained(2500);        // let a short "ok" from the old voice finish
+            GeminiAudio::Flush();
+            CloseLink(link);
+            set_state(State::kThinking);
+            status("Switching voice...");
+            std::string e;
+            if (!OpenLink(link, voice_now, lang_now, &e)) {
+                res.error = Ascii(e, 110);
+                break;
+            }
+            sess = link.sess.get();
+            if (!announce_text.empty()) SendText(sess, announce_text);
+            codec->EnableInput(true);
+            speaking = false;
+            voice_seen = false;
+            last_voice = 0;
+            last_play = NowMs();
+            last_activity = NowMs();
+            fails = 0;
+            status("");
+            continue;
+        }
 
         // -- model audio started / finished --
         if (sess->speak_started.exchange(false)) {
@@ -672,8 +824,8 @@ GeminiLive::Result GeminiLive::RunSession(AudioCodec* codec, const Events& ev,
 
     // ---- 5. wind down ----
     codec->EnableInput(false);
-    const std::string ws_err = sess->GetError();
-    teardown();
+    const std::string ws_err = link.sess ? link.sess->GetError() : std::string();
+    CloseLink(link);
 
     if (user_stop || !res.error.empty()) {
         GeminiAudio::Stop();                       // cut the sound immediately

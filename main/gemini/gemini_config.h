@@ -4,7 +4,9 @@
 // Either paste the token here (use a PRIVATE repo!) or leave the placeholder and
 // add a GitHub secret named GEMINI_DEVICE_TOKEN; the workflow substitutes it.
 #define GEMINI_DEVICE_TOKEN  "PASTE_DEVICE_TOKEN_HERE"
-#define GEMINI_VOICE         "Kore"
+// Only used by the old /voice fallback. The Live path takes its voice from the Worker (KV / VOICE variable):
+// Puck = male (default), Kore = female. Switching is done by voice ("use the female voice").
+#define GEMINI_VOICE         "Puck"
 
 // ====== backend switch (stored in NVS namespace "gemini", key "llm_backend") ======
 #define GEMINI_NVS_NAMESPACE   "gemini"
@@ -32,7 +34,7 @@
 #define GEMINI_EXPECTED_NVS_OFFSET 0x9000
 
 // =====================================================================================
-//  Live API ("Bunduq") settings -- everything below is new
+//  Live API ("Bunduq") settings
 // =====================================================================================
 
 // 1 = talk through the Gemini Live WebSocket (token from the Worker's POST /token).
@@ -56,8 +58,11 @@
 // ---- network ----
 #define GEMINI_TOKEN_PATH              "/token"
 #define GEMINI_MEMORY_PATH             "/memory"
+#define GEMINI_TOOL_PATH               "/tool"          // web_search, play_radio, set_language, set_voice
 #define GEMINI_TOKEN_TIMEOUT_MS        12000
+#define GEMINI_TOOL_TIMEOUT_MS         20000            // weather/news/radio lookups can take several seconds
 #define GEMINI_TOKEN_RESP_MAX          16384   // bytes, heap/PSRAM (holds the whole setup JSON + station list)
+#define GEMINI_TOOL_RESP_MAX           8192
 #define GEMINI_WS_CONNECT_TIMEOUT_MS   10000
 #define GEMINI_WS_TASK_STACK           6144
 #define GEMINI_WS_BUFFER_SIZE          4096    // esp_websocket_client fragment buffer
@@ -69,13 +74,18 @@
 #define GEMINI_MIC_CHUNK_MS            40      // mic frame sent per WebSocket message
 
 // ---- speaker ----
-#define GEMINI_VOLUME_PERCENT          75      // set after codec start; lower = less amp current / brownout risk
+#define GEMINI_VOLUME_PERCENT          65      // set after codec start; lower = less amp current / brownout risk
 #define GEMINI_BEEP_AMPLITUDE          4500    // was 9000
+
+// ---- power / stability (used by gemini_app.cc) ----
+#define GEMINI_WIFI_TX_POWER_QDBM      52      // esp_wifi_set_max_tx_power unit is 0.25 dBm: 52 = 13 dBm
+#define GEMINI_BACKLIGHT_PERCENT       70
+#define GEMINI_HELP_MS                 6000    // BOOT shortcuts guide: how long it stays on screen
 
 // ---- PSRAM jitter buffer (MALLOC_CAP_SPIRAM) ----
 #define GEMINI_RING_BYTES              (512 * 1024)   // ~10.9 s of 24 kHz mono 16-bit
-#define GEMINI_PREBUFFER_MS            500     // fill this much before playback starts (400-600 recommended)
-#define GEMINI_REBUFFER_MS             300     // after an underrun, refill this much before resuming
+#define GEMINI_PREBUFFER_MS            900     // fill this much before playback starts (kills crackle on slow Wi-Fi)
+#define GEMINI_REBUFFER_MS             500     // after an underrun, refill this much before resuming
 #define GEMINI_PLAY_TASK_STACK         4096
 #define GEMINI_PLAY_TASK_PRIO          6
 #define GEMINI_PLAY_TASK_CORE          1
@@ -98,13 +108,15 @@ static_assert(GEMINI_VOLUME_PERCENT >= 0 && GEMINI_VOLUME_PERCENT <= 100, "volum
 #define GEMINI_RADIO_TASK_STACK        12288   // MP3/AAC decoder needs more stack than the rest
 #define GEMINI_RADIO_TASK_PRIO         5
 #define GEMINI_RADIO_RECONNECT_TRIES   3
+#define GEMINI_RADIO_MAX_CANDIDATES    6       // stream URLs the Worker may return; tried in order until one plays
 
 // ---- RoboEyes (LVGL, landscape 320x240, black background) ----
 #define GEMINI_EYES_ENABLED            1
 #define GEMINI_LCD_W                   320
 #define GEMINI_LCD_H                   240
-#define GEMINI_EYES_FRAME_MS           33      // ~30 fps animation timer
-#define GEMINI_EYE_COLOR               0x35E0FF
+#define GEMINI_EYES_FRAME_MS           33      // ~30 fps animation timer while nothing is playing
+#define GEMINI_EYES_FRAME_PLAYING_MS   100     // ~10 fps while audio plays, so SPI DMA never starves I2S
+#define GEMINI_EYE_COLOR               0x3DB8FF   // bright sky blue (#3DB8FF), true RGB
 #define GEMINI_EYE_W                   84
 #define GEMINI_EYE_H                   104
 #define GEMINI_EYE_GAP                 52      // space between the two eyes

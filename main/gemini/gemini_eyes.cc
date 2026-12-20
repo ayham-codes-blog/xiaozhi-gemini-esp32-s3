@@ -63,6 +63,7 @@ struct Eyes {
     int dots_vis[3] = {-1, -1, -1};
     int caption_vis = -1;
     lv_timer_t* timer = nullptr;
+    int period = GEMINI_EYES_FRAME_MS;      // current LVGL timer period (slower while audio plays)
     EyeW e[2];
 
     int W = GEMINI_LCD_W, H = GEMINI_LCD_H;
@@ -121,13 +122,20 @@ lv_obj_t* Prim(lv_obj_t* parent, uint32_t color, int radius) {
     return o;
 }
 
+void SetRgb(Pose& p, int r, int g, int b) {
+    p.r = (float)r;
+    p.g = (float)g;
+    p.b = (float)b;
+}
+
+// All colours are true RGB (the panel's colour order is no longer forced to BGR).
+// Base = GEMINI_EYE_COLOR (bright sky blue #3DB8FF); every emotion is a tint that stays in the same family,
+// except love / angry / error which deliberately leave it.
 Pose Target(int mode, int emo, float lvl, float t, float gdx, float gdy, float s) {
     Pose p;
     p.w = GEMINI_EYE_W * s;
     p.h = GEMINI_EYE_H * s;
-    p.r = (float)((GEMINI_EYE_COLOR >> 16) & 0xFF);
-    p.g = (float)((GEMINI_EYE_COLOR >> 8) & 0xFF);
-    p.b = (float)(GEMINI_EYE_COLOR & 0xFF);
+    SetRgb(p, (GEMINI_EYE_COLOR >> 16) & 0xFF, (GEMINI_EYE_COLOR >> 8) & 0xFF, GEMINI_EYE_COLOR & 0xFF);
 
     const bool speaking = mode == (int)EyeMode::kSpeaking;
     const bool radio = mode == (int)EyeMode::kRadio;
@@ -137,9 +145,7 @@ Pose Target(int mode, int emo, float lvl, float t, float gdx, float gdy, float s
         p.h *= 1.22f;
         p.dy = -5.0f * s;
         p.dx = 2.0f * s * sinf(t * 1.7f);
-        p.r = std::min(255.0f, p.r + 50.0f);   // brighter = attentive
-        p.g = std::min(255.0f, p.g + 20.0f);
-        p.b = std::min(255.0f, p.b + 5.0f);
+        SetRgb(p, 105, 205, 255);                  // lighter sky blue = attentive
         return p;
     }
     if (mode == (int)EyeMode::kThinking) {
@@ -154,7 +160,7 @@ Pose Target(int mode, int emo, float lvl, float t, float gdx, float gdy, float s
         p.lti = 0.06f;
         p.dy = 8.0f * s;
         p.h *= 0.9f;
-        p.r = 255; p.g = 70; p.b = 70;
+        SetRgb(p, 255, 70, 70);
         return p;
     }
 
@@ -176,10 +182,11 @@ Pose Target(int mode, int emo, float lvl, float t, float gdx, float gdy, float s
         case (int)EyeEmotion::kHappy:
             p.lb = std::max(p.lb, 0.36f);
             p.h *= 0.95f;
+            SetRgb(p, 90, 215, 255);               // brighter, sunnier sky blue
             break;
         case (int)EyeEmotion::kLove:
             p.lb = std::max(p.lb, 0.34f);
-            p.r = 255; p.g = 111; p.b = 168;
+            SetRgb(p, 255, 111, 168);
             p.w *= 1.0f + 0.04f * sinf(t * 6.0f);
             p.h *= 1.0f + 0.04f * sinf(t * 6.0f);
             break;
@@ -188,26 +195,30 @@ Pose Target(int mode, int emo, float lvl, float t, float gdx, float gdy, float s
             p.lti = 0.06f;
             p.dy += 8.0f * s;
             p.h *= 0.9f;
+            SetRgb(p, 70, 130, 225);               // deeper, cooler blue
             break;
         case (int)EyeEmotion::kAngry:
             p.lto = 0.08f;
             p.lti = 0.50f;
             p.h *= 0.9f;
-            p.r = 255; p.g = 122; p.b = 61;
+            SetRgb(p, 255, 110, 60);
             break;
         case (int)EyeEmotion::kSurprised:
             p.w *= 1.12f;
             p.h *= 1.28f;
+            SetRgb(p, 175, 228, 255);              // almost white-blue
             break;
         case (int)EyeEmotion::kSleepy:
             p.lto = 0.5f;
             p.lti = 0.5f;
             p.dy += 8.0f * s;
             p.h *= 0.9f;
+            SetRgb(p, 45, 125, 195);               // dim blue
             break;
         case (int)EyeEmotion::kCurious:
             p.scr = 1.22f;
             p.dy -= 4.0f * s;
+            SetRgb(p, 70, 225, 235);               // a touch more cyan
             break;
         default:
             break;
@@ -234,8 +245,17 @@ void OnTimer(lv_timer_t*) {
     const int64_t now = NowMs();
     float dt = (float)(now - E.last_ms);
     E.last_ms = now;
-    dt = Clamp(dt, 1.0f, 100.0f);
+    dt = Clamp(dt, 1.0f, 120.0f);
     const float t = (float)now / 1000.0f;
+
+    // While audio is playing, redraw less often: every LCD flush is an SPI DMA burst that competes with the I2S DMA
+    // for internal RAM / bus time, and that is what made the speech crackle.
+    const bool audio_busy = GeminiAudio::IsPlaying() || GeminiAudio::Level() > 3;
+    const int want_period = audio_busy ? GEMINI_EYES_FRAME_PLAYING_MS : GEMINI_EYES_FRAME_MS;
+    if (want_period != E.period && E.timer) {
+        lv_timer_set_period(E.timer, (uint32_t)want_period);
+        E.period = want_period;
+    }
 
     const int mode = E.mode.load();
     int emo = E.emo.load();
@@ -261,7 +281,9 @@ void OnTimer(lv_timer_t*) {
 
     const Pose tgt = Target(mode, emo, E.lvl, t, E.gdx, E.gdy, E.s);
     const bool fast = mode == (int)EyeMode::kSpeaking || mode == (int)EyeMode::kRadio;
-    EaseTo(E.cur, tgt, fast ? 0.5f : 0.28f);
+    // fewer frames while audio plays -> bigger easing step so the motion keeps its speed
+    const float k = audio_busy ? (fast ? 0.7f : 0.5f) : (fast ? 0.5f : 0.28f);
+    EaseTo(E.cur, tgt, k);
 
     // ---- blink ----
     const bool can_blink = mode != (int)EyeMode::kRadio && tgt.lb < 0.3f;
@@ -327,18 +349,18 @@ void OnTimer(lv_timer_t*) {
         }
 
         // upper lid: stepped strips (outer side = left for the left eye, right for the right eye)
-        for (int k = 0; k < kStrips; k++) {
-            const float f = ((float)k + 0.5f) / (float)kStrips;
+        for (int k2 = 0; k2 < kStrips; k2++) {
+            const float f = ((float)k2 + 0.5f) / (float)kStrips;
             const float tt = i == 0 ? f : 1.0f - f;   // 0 = outer, 1 = inner
             const float lt = E.cur.lto + (E.cur.lti - E.cur.lto) * tt;
             const int hpx = (int)lroundf(lt * (float)ih);
             if (hpx >= 1) {
-                const int sx = x + k * iw / kStrips;
-                const int sx2 = x + (k + 1) * iw / kStrips;
-                Place(ew.strip[k], ew.c_strip[k], sx, y - 2, std::max(1, sx2 - sx), hpx + 2);
-                Vis(ew.strip[k], ew.strip_vis[k], true);
+                const int sx = x + k2 * iw / kStrips;
+                const int sx2 = x + (k2 + 1) * iw / kStrips;
+                Place(ew.strip[k2], ew.c_strip[k2], sx, y - 2, std::max(1, sx2 - sx), hpx + 2);
+                Vis(ew.strip[k2], ew.strip_vis[k2], true);
             } else {
-                Vis(ew.strip[k], ew.strip_vis[k], false);
+                Vis(ew.strip[k2], ew.strip_vis[k2], false);
             }
         }
     }
@@ -440,6 +462,7 @@ bool GeminiEyes::Show() {
     E.next_blink = now + 1500;
     E.next_glance = now + 1200;
     E.shown = true;
+    E.period = GEMINI_EYES_FRAME_MS;
     E.timer = lv_timer_create(OnTimer, GEMINI_EYES_FRAME_MS, nullptr);
     ESP_LOGW(TAG, "eyes on (%dx%d, scale %.2f)", E.W, E.H, (double)E.s);
     return true;
