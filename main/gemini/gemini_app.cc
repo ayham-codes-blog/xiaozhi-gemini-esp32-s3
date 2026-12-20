@@ -9,11 +9,14 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <ctime>
+#include <sys/time.h>
 
 #include <driver/gpio.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
+#include <esp_netif_sntp.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_system.h>
@@ -82,6 +85,47 @@ void Beep(AudioCodec* codec, int freq_hz, int ms) {
     codec->OutputData(pcm);
     SleepMs(80);
     codec->EnableOutput(false);
+}
+
+// Detailed message in the main area of the screen (errors, replies).
+void Show(const char* role, const std::string& text) {
+    auto* d = Board::GetInstance().GetDisplay();
+    if (d) d->SetChatMessage(role, text.c_str());
+}
+
+// Xiaozhi normally gets the time from its own server during the OTA check, which Gemini mode skips.
+// Without a valid clock every HTTPS certificate looks "not yet valid" and the TLS handshake fails.
+bool TimeValid() { return time(nullptr) > 1700000000; }   // later than Nov 2023
+
+void SetTimeFromBuild() {
+    static const char* kMonths = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4] = {0};
+    int day = 1, year = 2026, h = 0, m = 0, sec = 0;
+    sscanf(__DATE__, "%3s %d %d", mon, &day, &year);
+    sscanf(__TIME__, "%d:%d:%d", &h, &m, &sec);
+    const char* p = strstr(kMonths, mon);
+    struct tm t = {};
+    t.tm_year = year - 1900;
+    t.tm_mon = p ? (int)(p - kMonths) / 3 : 0;
+    t.tm_mday = day;
+    t.tm_hour = h;
+    t.tm_min = m;
+    t.tm_sec = sec;
+    struct timeval tv = {mktime(&t), 0};
+    settimeofday(&tv, nullptr);
+}
+
+bool EnsureTime() {
+    if (TimeValid()) return true;
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    esp_err_t e = esp_netif_sntp_init(&cfg);
+    if (e == ESP_OK || e == ESP_ERR_INVALID_STATE) {
+        esp_netif_sntp_sync_wait(pdMS_TO_TICKS(15000));
+    }
+    if (TimeValid()) return true;
+    ESP_LOGW(TAG, "SNTP failed; using firmware build time as a fallback clock");
+    SetTimeFromBuild();
+    return false;
 }
 
 bool HasIp() {
@@ -168,10 +212,11 @@ void Converse(AudioCodec* codec) {
     if (!rec) { Status("Out of memory"); return; }
 
     Status("Listening...");
+    Show("system", "Speak now...");
     Beep(codec, 1000, 100);          // 1 beep = speak now
     SleepMs(150);
     size_t n16 = Record(codec, rec.get(), cap16);
-    if (n16 < 4800) { Status("No speech"); Beep(codec, 500, 150); SleepMs(500); Status("Gemini ready"); return; }
+    if (n16 < 4800) { Status("No speech"); Show("system", "No speech heard"); Beep(codec, 500, 150); SleepMs(500); Status("Gemini ready"); return; }
 
     Status("Thinking...");
     auto r = GeminiClient::Chat(rec.get(), n16);
@@ -179,12 +224,14 @@ void Converse(AudioCodec* codec) {
     if (!r.ok) {
         ESP_LOGE(TAG, "chat failed: %s", r.error.c_str());
         Status("Chat error");
+        Show("system", "/chat failed: " + r.error);
         Beep(codec, 300, 400);           // long low beep = error
         SleepMs(1500);
         Status("Gemini ready");
         return;
     }
     ESP_LOGW(TAG, "reply: %s", r.text.c_str());
+    Show("assistant", r.text);
 
     Status("Speaking...");
     const int out_rate = codec->output_sample_rate();
@@ -203,6 +250,7 @@ void Converse(AudioCodec* codec) {
     if (!ok) {
         ESP_LOGE(TAG, "tts failed: %s", err.c_str());
         Status("TTS error");
+        Show("system", "/tts failed: " + err);
         Beep(codec, 300, 400);
         SleepMs(1500);
     }
@@ -296,6 +344,8 @@ void GeminiApp::Run() {
     AudioCodec* codec = board.GetAudioCodec();
     InitButton();
 
+    // Application::Initialize() normally builds the on-screen layout; without it the LCD stays blank/white.
+    if (auto* d = board.GetDisplay()) d->SetupUI();
     codec->Start();
     Status("Connecting Wi-Fi");
     board.StartNetwork();
@@ -307,7 +357,15 @@ void GeminiApp::Run() {
         esp_restart();
     }
 
+    Status("Syncing time");
+    const bool ntp_ok = EnsureTime();
+    time_t now = time(nullptr);
+    struct tm tmv = {};
+    gmtime_r(&now, &tmv);
+    ESP_LOGW(TAG, "clock: %04d-%02d-%02d (%s)", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, ntp_ok ? "NTP" : "build-time fallback");
+
     Status("Gemini ready");
+    Show("system", ntp_ok ? "Tap BOOT, then speak" : "Tap BOOT, then speak (clock: fallback)");
     Beep(codec, 880, 120);               // rising 2 beeps = Gemini mode is up
     Beep(codec, 1320, 120);
     ESP_LOGW(TAG, "Gemini mode ready. Short press BOOT = talk, hold 1.5-5 s = default backend, hold 5 s = boot menu.");

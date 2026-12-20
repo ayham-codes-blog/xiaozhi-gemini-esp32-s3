@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <vector>
 
@@ -13,6 +15,8 @@
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <mbedtls/base64.h>
+
+static const char* TAG = "GeminiClient";
 
 namespace {
 
@@ -70,6 +74,18 @@ std::string ErrorFromBody(const std::string& body, int status) {
     return "HTTP " + std::to_string(status) + ": " + msg;
 }
 
+// "what failed, ESP error code, socket errno, current year" - a year of 1970 means the clock was never set (TLS date check fails).
+std::string Diag(const char* what, int esp_err, esp_http_client_handle_t c) {
+    time_t now = time(nullptr);
+    struct tm t = {};
+    gmtime_r(&now, &t);
+    char b[112];
+    snprintf(b, sizeof(b), "%s (err 0x%x, errno %d, year %d)", what, (unsigned)esp_err,
+             c ? esp_http_client_get_errno(c) : 0, t.tm_year + 1900);
+    ESP_LOGE(TAG, "%s", b);
+    return b;
+}
+
 // Opens the connection, sends the body, reads the response headers.
 bool PostJson(const char* path, const char* body, size_t len, HttpPtr& out, int* status, std::string* err) {
     std::string url = std::string(GEMINI_WORKER_URL) + path;
@@ -86,15 +102,17 @@ bool PostJson(const char* path, const char* body, size_t len, HttpPtr& out, int*
     esp_http_client_set_header(c.get(), "Content-Type", "application/json");
     esp_http_client_set_header(c.get(), "X-Device-Token", GEMINI_DEVICE_TOKEN);
 
-    if (esp_http_client_open(c.get(), (int)len) != ESP_OK) { *err = "connect failed"; return false; }
+    esp_err_t oe = esp_http_client_open(c.get(), (int)len);
+    if (oe != ESP_OK) { *err = Diag("connect/TLS failed", oe, c.get()); return false; }
     size_t off = 0;
     while (off < len) {
         int w = esp_http_client_write(c.get(), body + off, (int)std::min<size_t>(len - off, 4096));
-        if (w <= 0) { *err = "send failed"; return false; }
+        if (w <= 0) { *err = Diag("send failed", w, c.get()); return false; }
         off += (size_t)w;
     }
-    if (esp_http_client_fetch_headers(c.get()) == -1) { *err = "no response"; return false; }
+    if (esp_http_client_fetch_headers(c.get()) == -1) { *err = Diag("no response/timeout", -1, c.get()); return false; }
     *status = esp_http_client_get_status_code(c.get());
+    ESP_LOGW(TAG, "%s -> HTTP %d", path, *status);
     out = std::move(c);
     return true;
 }
