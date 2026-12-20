@@ -7,18 +7,49 @@ import os, re, sys, pathlib
 
 root = pathlib.Path(sys.argv[1])
 
+# ---------------------------------------------------------------- 0) the overlay must be complete
+GEMINI_SOURCES = [
+    "gemini/gemini_client.cc",
+    "gemini/gemini_audio.cc",
+    "gemini/gemini_eyes.cc",
+    "gemini/gemini_live.cc",
+    "gemini/gemini_radio.cc",
+    "gemini/gemini_app.cc",
+]
+GEMINI_HEADERS = [
+    "gemini/gemini_config.h",
+    "gemini/gemini_client.h",
+    "gemini/gemini_audio.h",
+    "gemini/gemini_eyes.h",
+    "gemini/gemini_live.h",
+    "gemini/gemini_radio.h",
+    "gemini/gemini_app.h",
+]
+absent = [f for f in GEMINI_SOURCES + GEMINI_HEADERS if not (root / "main" / f).exists()]
+if absent:
+    sys.exit("ERROR: overlay files missing in main/: " + ", ".join(absent) + " (copy them into your repo's main/gemini/)")
+
 # ---------------------------------------------------------------- 1) CMake sources
 cm = root / "main" / "CMakeLists.txt"
 s = cm.read_text()
-if "gemini/gemini_client.cc" not in s:
-    s, n = re.subn(r"set\(SOURCES", 'set(SOURCES "gemini/gemini_client.cc" "gemini/gemini_app.cc"', s, count=1)
+todo_src = [f for f in GEMINI_SOURCES if f'"{f}"' not in s]
+if todo_src:
+    add = " ".join(f'"{f}"' for f in todo_src)
+    s, n = re.subn(r"set\(SOURCES", lambda m: "set(SOURCES " + add, s, count=1)
     if n != 1:
         sys.exit("ERROR: 'set(SOURCES' not found in main/CMakeLists.txt - send me that file")
     cm.write_text(s)
-    print("patched main/CMakeLists.txt")
+    print("patched main/CMakeLists.txt: + " + " ".join(todo_src))
+else:
+    print("main/CMakeLists.txt already lists every Gemini source")
 
 # ---- 1b) component requirements for our sources (IDF 6.x no longer links every component into "main") ----
-NEEDED = ["esp_http_client", "esp-tls", "mbedtls", "app_update"]
+NEEDED = [
+    "esp_http_client", "esp-tls", "mbedtls", "app_update",
+    "json",                                # cJSON (worker replies, Live tool calls)
+    "espressif__esp_websocket_client",     # Live API WebSocket (added to the manifest below)
+    "espressif__esp_audio_codec",          # MP3/AAC radio decoding (already in the upstream manifest)
+]
 
 def add_priv_requires(cmake_text, needed):
     m = re.search(r"idf_component_register\s*\(", cmake_text)
@@ -55,6 +86,20 @@ def add_priv_requires(cmake_text, needed):
     return new
 
 cm.write_text(add_priv_requires(cm.read_text(), NEEDED))
+
+# ---- 1c) managed component for the Live API WebSocket ----
+mf = root / "main" / "idf_component.yml"
+if not mf.exists():
+    sys.exit("ERROR: main/idf_component.yml not found - send me the file list of main/")
+mt = mf.read_text()
+if "esp_websocket_client" in mt:
+    print("idf_component.yml already has esp_websocket_client")
+else:
+    mt, n = re.subn(r"^dependencies:[ \t]*$", "dependencies:\n  espressif/esp_websocket_client: '*'", mt, count=1, flags=re.M)
+    if n != 1:
+        sys.exit("ERROR: 'dependencies:' not found in main/idf_component.yml - send me that file")
+    mf.write_text(mt)
+    print("added espressif/esp_websocket_client to main/idf_component.yml")
 
 # ---------------------------------------------------------------- 2) version pin (stops OTA overwriting your other apps)
 top = root / "CMakeLists.txt"
